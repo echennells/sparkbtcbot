@@ -109,6 +109,17 @@ SPARK_NETWORK=MAINNET
 # SPARK_L402_HOLDS_PATH=/custom/dir       # unfinished L402 purchases (default ~/.spark/l402-holds/)
 ```
 
+## Releasing
+
+Before tagging `vX.Y.Z`, in this order:
+
+1. **Tests:** `npm test`, the read-only REGTEST tier (`npx vitest run tests/integration --exclude tests/integration/funded`) and the funded tier (`tests/integration/funded`, needs `SPARK_TEST_MNEMONIC`).
+2. **Evals** touched by the change (`eval-notes/NOTES.md` says how to run them), and a Trail of Bits-style review of the diff since the last review.
+3. **Refresh the Nix pin:** `nix flake update`, then commit `flake.lock`. The flake builds the CLI with the Node from that nixpkgs pin, and nothing else updates it (it sat at 2026-09-13 until 0.11.0). The `Nix` CI job builds the flake, runs `sparkbtcbot help` on the result and runs the unit tests in the Nix sandbox (`nix flake check`).
+4. **Version:** `npm version X.Y.Z --no-git-tag-version`, then `npm run version` (it syncs `.claude-plugin/marketplace.json`). Rename `## Unreleased` in `CHANGELOG.md`.
+5. **Install test:** `npm pack`, install the tarball into an empty project, import the entry points, run `sparkbtcbot help`.
+6. **Push** the branch to `main`, then the tag: `publish.yml` tests, publishes with provenance and creates the GitHub Release from the changelog. A new runtime dependency under 48 hours old can't be installed by users who run an age gate, so tag after it has aged.
+
 ## Security Note
 
 The mnemonic is encrypted at rest in `~/.spark/seed.enc` (scrypt + AES-256-GCM). The runtime reads `SPARK_PASSPHRASE` from env and decrypts at boot — there is no plaintext-mnemonic-in-`.env` path. Both passphrase and seed file together grant full wallet access (no permission scoping like NWC). Use dedicated wallets with limited funds for agents.
