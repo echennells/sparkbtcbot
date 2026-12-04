@@ -22,10 +22,19 @@ Spark SDK 0.17 (by way of 0.16). The SDK now settles a failed Spark send before 
 ### Changed
 
 - **A Lightning payment Spark's Lightning service didn't answer for is `PAYMENT_COMMITTED` with `err.transferId`, not a failure** (spark-sdk 0.17). The invoice may have been paid; its next step says to resolve it, and that a retry of the same invoice is safe.
-- **A retry of an invoice under its recorded id resumes the held Lightning payment** (spark-sdk 0.17 `resumeLightningSend`) instead of paying anew: it picks no new sats, so it can't fail on balance or pay twice, and returns that payment's request with `resumed: true`. A resumed payment that failed is `LIGHTNING_PAYMENT_FAILED`, with its dead id dropped. Verified on REGTEST: a retry of a paid invoice returned the first payment's request and paid nothing new.
-- **With `SPARK_LN_DEDUP=off`, the Lightning service's refusal is `PAYMENT_COMMITTED` with `reason: "LIGHTNING_SEND_REFUSED"`**: almost certainly not paid, but its sats stay held until `resolveSendOutcome` says `notSent`.
+- **A retry of the same Lightning invoice settles the earlier attempt first**, ahead of the expiry, fee and budget checks: `resolveSendOutcome` on its id, then, unless it says `notSent`, a resume of the held Lightning payment (spark-sdk 0.17 `resumeLightningSend`), which picks no new sats, so it can't fail on balance or pay twice, and answers after the invoice expired too. The result is that payment's request with `resumed: true`. `notSent` drops the dead id and pays anew under a new one; a resumed payment that failed is `LIGHTNING_PAYMENT_FAILED`, with its dead id dropped. An amountless invoice resumes with its earlier attempt's amount, which the dedup store now records (a different `amountSats` is `AMOUNT_MISMATCH`). Verified on REGTEST: a retry of a paid invoice returned the first payment's request and paid nothing new.
+- **With `SPARK_LN_DEDUP=off` and no `transferId`, the Lightning service's refusal is `PAYMENT_COMMITTED` with `reason: "LIGHTNING_SEND_REFUSED"`**: almost certainly not paid, but its sats stay held until `resolveSendOutcome` says `notSent`. Under any caller id (the dedup id included) the SDK reports a refusal as unknown.
 - **Paying a Spark invoice that is already paid is `PAYMENT_ALREADY_SETTLED`, not a dead end.** The operators refuse it as already paid, 0.16 reports that as "unknown", `resolveSendOutcome` stays unknown and a resend under the id is refused (REGTEST, 2026-11-28). The wrapper asks the operators which transfer paid the invoice (`querySparkInvoices`) and says whether it was this wallet's, this very call's, or another wallet's. Inside a Lightning invoice, a Spark invoice another wallet paid is `INVOICE_INVALID` (`reason: "EMBEDDED_SPARK_INVOICE_PAID"`), since it says nothing about the Lightning invoice.
 - **A Spark send the SDK shows rolled back is `SPARK_REFUSED`, with nothing counted** (0.16's bare `SparkStartTransferError`). Lightning's dedup record for it is dropped, since the operators keep the id. The SDK's verdict wins over the operators' "already exists" text, which can come back on such a send too.
+
+### Fixed (review, 2026-12-04)
+
+- **A Lightning payment the SDK reports `notSent` can be paid again.** Every retry used to resume the dead payment and read "unknown" forever, and the operators' duplicate-id text on such an id could even read as settled; the operators' text now counts as settled only when `resolveSendOutcome` agrees.
+- **An embedded Spark invoice this wallet paid for something else** no longer reads as this Lightning invoice paid (`INVOICE_INVALID`, `EMBEDDED_SPARK_INVOICE_PAID`, naming the transfer).
+- **`fulfillInvoice` and Lightning's Spark route** now give the same `EARLIER_SEND_UNRESOLVED` as `transfer()` for a retry under an earlier send's id that fails before sending.
+- **With `SPARK_LN_DEDUP=off`**, the unknown step says to pass the `transferId` on the retry, never "can't pay twice".
+- **An already-paid invoice whose payer can't be read** is "paid, payer unknown", never "another wallet"; the payer is read from `senders`.
+- A resend under `transfer()`'s `transferId` still counts against the budget (the wrapper can't tell a reported id from a new one there); a Lightning resume doesn't.
 
 ### Fixed (review, 2026-11-28)
 

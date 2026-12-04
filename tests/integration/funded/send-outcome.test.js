@@ -114,7 +114,7 @@ describeFunded("spark-sdk 0.16 send outcomes (REGTEST, funded)", () => {
     expect(rx.available + rx.incoming).toBe(start + 120n); // paid exactly once
   }, 300_000);
 
-  it("a Lightning invoice whose embedded Spark invoice is already paid reads as settled by this wallet, from the operators' record", async () => {
+  it("a Lightning invoice whose embedded Spark invoice this wallet already paid, with no record tying it to this invoice: INVOICE_INVALID naming that transfer", async () => {
     const start = (await readRx()).available;
     const made = await receiver.createLightningInvoice({ amountSats: 130, memo: "embedded", expirySeconds: 600, includeSparkInvoice: true });
     const bolt11 = made.invoice?.encodedInvoice ?? made.encodedInvoice;
@@ -123,16 +123,18 @@ describeFunded("spark-sdk 0.16 send outcomes (REGTEST, funded)", () => {
     expect(await settleRx(Number(start) + 130)).toEqual({ available: start + 130n, incoming: 0n });
 
     // Another agent with its own dedup store sends under a new transferId, so
-    // the operators answer "invoice has already been paid".
+    // the operators answer "invoice has already been paid". With no record
+    // tying the paying transfer to this invoice, it can't be told from a
+    // payment for something else (review 2026-12-04, S1-6): the wrapper names
+    // the transfer instead of calling this invoice paid.
     const savedDedup = process.env.SPARK_LN_DEDUP_PATH;
     const dedup = await mkdtemp(join(tmpdir(), "send-outcome-dedup-"));
     process.env.SPARK_LN_DEDUP_PATH = dedup;
     try {
       const again = await caught(() => new SparkAgent(payer, "REGTEST").payLightningInvoice(bolt11, { maxAmountSats: 200 }));
       console.log("pay it again, fresh dedup store:", JSON.stringify({ ...brief(again), transfer: again.err?.transfer, reason: again.err?.reason }));
-      expect(again.err?.code).toBe("PAYMENT_ALREADY_SETTLED");
-      expect(again.err.transfer).toMatchObject({ amountSats: 130 });
-      expect(again.err.transferId).toBe(first.id);
+      expect(again.err).toMatchObject({ code: "INVOICE_INVALID", reason: "EMBEDDED_SPARK_INVOICE_PAID" });
+      expect(again.err.transfer).toMatchObject({ id: first.id, amountSats: 130 });
     } finally {
       if (savedDedup === undefined) delete process.env.SPARK_LN_DEDUP_PATH;
       else process.env.SPARK_LN_DEDUP_PATH = savedDedup;

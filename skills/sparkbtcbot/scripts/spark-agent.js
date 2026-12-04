@@ -282,7 +282,7 @@ function lightningPaymentFailed(status, { sendId, invoiceHash }) {
     "LIGHTNING_PAYMENT_FAILED",
     {
       status, sendId, invoiceHash, fundsReturned: returned,
-      ...(returned ? { retryable: "yes", nextStep: "The payee was not paid and the sats are back: trying this payment again is safe." } : {}),
+      ...(returned ? { retryable: "yes", nextStep: "The payee was not paid and the sats are back: trying this payment again, after a short pause, is safe." } : {}),
     },
   );
 }
@@ -648,9 +648,18 @@ function lightningUnknownStep(transferId, next) {
   );
 }
 
-// Marks an error #resumeHeldLightningSend already mapped, so the send's catch
-// rethrows it as is.
-const RESUME_MAPPED = Symbol("sparkagent.resumeMapped");
+// The same with SPARK_LN_DEDUP off: no store keeps the id, so the retry is
+// safe only when the caller passes it (review 2026-12-04, D1-2).
+function lightningUnknownStepNoDedup(transferId, next) {
+  return (
+    `Call agent.resolveSendOutcome("${transferId}") before anything else. "committed": the invoice was paid; don't pay ` +
+    `again. "notSent": it wasn't paid and its sats came back. "unknown": the payment can still be in flight: retry this ` +
+    `same invoice with payLightningInvoice(bolt11, { transferId: "${transferId}" }) (SPARK_LN_DEDUP is off, so only that ` +
+    `id keeps the retry from paying twice), or wait and ask again. Never pay a new invoice for this purchase, or under a ` +
+    `new transferId, while it is unknown. ${next}`
+  );
+}
+
 
 // spark-sdk 0.16 refuses a resend under an id while it still holds the
 // earlier send (about two minutes), before choosing any leaves: nothing is
@@ -1961,6 +1970,68 @@ export class SparkAgent {
     }
   }
 
+  // What became of the earlier attempt at this invoice, before paying again.
+  // resolveSendOutcome first: "notSent" (rolled back, or its swap came back)
+  // frees the invoice, and the id goes, since the operators keep it and every
+  // resume of it was refused again (review 2026-12-04, S1-1, D1-8). Otherwise
+  // a held Lightning payment is resumed. Returns that payment's request, or
+  // null to pay as before. Throws already-mapped errors; nothing is sent here.
+  async #settleEarlierLightningAttempt(bolt11, { transferId, recordedAmount, callerAmount, maxFeeSats }) {
+    const invoiceHash = invoicePaymentHash(bolt11) ?? undefined;
+    // An amountless invoice resumes with the amount the earlier attempt was
+    // made with: a different one would read as the SSP's fee.
+    if (recordedAmount !== undefined && callerAmount !== undefined && recordedAmount !== callerAmount) {
+      throw annotateError(
+        new Error(
+          `SparkAgent.payLightningInvoice: the earlier attempt to pay this invoice was for ${recordedAmount} sats, not ` +
+            `${callerAmount}. Nothing was sent by this call.`,
+        ),
+        "AMOUNT_MISMATCH",
+        {
+          field: "amountSats",
+          nextStep: `Nothing was sent. Call again with amountSats: ${recordedAmount}, the amount of the earlier attempt: a retry settles that payment, it doesn't start another.`,
+        },
+      );
+    }
+    let kind = "unknown";
+    if (typeof this.#wallet.resolveSendOutcome === "function") {
+      try {
+        kind = (await this.#wallet.resolveSendOutcome(transferId))?.kind ?? "unknown";
+      } catch {
+        kind = "unknown"; // a failed read says nothing: no reason to pay anew
+      }
+    }
+    if (kind === "notSent") {
+      if (this.#lnDedup) {
+        if (!this.#lnInFlight.get(invoiceDedupKey(bolt11))) await this.#lnDedup.forget(bolt11, transferId).catch(() => {});
+        return null; // pays anew, under a new id
+      }
+      // The caller manages the id (SPARK_LN_DEDUP off): this one is spent.
+      throw annotateError(
+        new Error(
+          `SparkAgent.payLightningInvoice: the earlier attempt under transferId ${transferId} didn't go through, and its sats came back. ` +
+            `Nothing was sent by this call.`,
+        ),
+        "LIGHTNING_PAYMENT_FAILED",
+        {
+          retryable: "yes", fundsReturned: true, status: null, transferId, invoiceHash,
+          nextStep: `The earlier payment wasn't made and its sats are back. To pay this invoice, call again without transferId ${transferId} (or with a new one): the operators keep that id.`,
+        },
+      );
+    }
+    if (typeof this.#wallet.resumeLightningSend !== "function") return null;
+    const held = await this.#resumeHeldLightningSend(bolt11, { transferId, maxFeeSats, amountSatsToSend: recordedAmount ?? callerAmount, invoiceHash });
+    if (held instanceof Error) throw held;
+    if (!held) return null;
+    // A failed one is over: say so, and drop its dead id, or every retry would
+    // resume the same failure.
+    if (isTerminalLightningFailure(held.status)) {
+      if (this.#lnDedup && !this.#lnInFlight.get(invoiceDedupKey(bolt11))) await this.#lnDedup.forget(bolt11, transferId).catch(() => {});
+      throw lightningPaymentFailed(held.status, { sendId: held.id, invoiceHash });
+    }
+    return held;
+  }
+
   // A retry of an invoice under its recorded transferId (spark-sdk 0.17): when
   // the operators hold a Lightning swap from this wallet under that id, ask
   // Spark's Lightning service about it again (resumeLightningSend) instead of
@@ -1969,9 +2040,8 @@ export class SparkAgent {
   // the same request only after selecting leaves again. Returns the request
   // the SSP holds, or null when no such swap exists (the earlier attempt went
   // over Spark, or never swapped), and the caller then pays as before. Its
-  // errors are already mapped (RESUME_MAPPED): this call sent nothing.
+  // errors come back already mapped, as values: this call sent nothing.
   async #resumeHeldLightningSend(bolt11, { transferId, maxFeeSats, amountSatsToSend, invoiceHash }) {
-    const mapped = (e) => Object.assign(e, { [RESUME_MAPPED]: true });
     try {
       return await this.#wallet.resumeLightningSend({
         invoice: bolt11,
@@ -1982,7 +2052,7 @@ export class SparkAgent {
     } catch (err) {
       if (err?.name === "SparkValidationError" && String(err.message ?? "").startsWith(NO_LIGHTNING_SWAP)) return null;
       if (sendOutcomeOf(err)?.kind === "unknown") {
-        return mapped(new PaymentCommittedError(
+        return new PaymentCommittedError(
           `SparkAgent.payLightningInvoice: an earlier payment of this invoice (transfer ${transferId}) is still unresolved: ` +
             `Spark's Lightning service gave no answer that shows what it did with it. Nothing new was sent by this call. ` +
             `Don't pay this invoice, or another for the same thing, by any other path.`,
@@ -1990,13 +2060,13 @@ export class SparkAgent {
             settled: null, op: "lightning_pay", invoiceHash, transferId, cause: err,
             nextStep: lightningUnknownStep(transferId, "Retrying this invoice later through payLightningInvoice asks again; it can't pay twice."),
           },
-        ));
+        );
       }
       // A swap under the id that doesn't fit this call (another invoice, a fee
       // above this call's maxFeeSats), or the operators couldn't be asked. The
       // earlier payment stays in doubt, and paying anew is no answer.
       const fee = err?.name === "SparkValidationError" && err.context?.field === "maxFeeSats" ? err.context.expected : null;
-      const e = mapped(new PaymentCommittedError(
+      const e = new PaymentCommittedError(
         `SparkAgent.payLightningInvoice: an earlier payment of this invoice (transfer ${transferId}) is held, and couldn't be ` +
           `resumed${fee ? `: it holds ${fee} in fees, above this call's maxFeeSats` : ` (${String(err?.message ?? err).slice(0, 160)})`}. ` +
           `Nothing new was sent by this call. Don't pay this invoice, or another for the same thing, by any other path.`,
@@ -2009,7 +2079,7 @@ export class SparkAgent {
               : "If the check itself fails, try again later.",
           ),
         },
-      ));
+      );
       e.reason = "EARLIER_SEND_UNRESOLVED";
       return e;
     }
@@ -2053,9 +2123,13 @@ export class SparkAgent {
         } catch {
           continue; // who paid it can't be read: left out, so it stays unknown
         }
-        const sender = t?.senderIdentityPublicKey;
-        const byThisWallet = Boolean(sender) && canonicalKey(sender) === me;
-        out.set(canonicalSparkInvoice(s.invoice), { transferId, byThisWallet, sawSender: Boolean(sender), transfer: byThisWallet ? readableTransfer(t) : null });
+        // `senders` is the SDK's authoritative list; the single field is
+        // deprecated (review 2026-12-04, S1-7).
+        const senders = Array.isArray(t?.senders) && t.senders.length
+          ? t.senders.map((x) => x?.identityPublicKey).filter(Boolean)
+          : t?.senderIdentityPublicKey ? [t.senderIdentityPublicKey] : [];
+        const byThisWallet = senders.some((k) => canonicalKey(k) === me);
+        out.set(canonicalSparkInvoice(s.invoice), { transferId, byThisWallet, sawSender: senders.length > 0, transfer: t ? readableTransfer(t) : null });
       }
       return out;
     } catch {
@@ -2361,6 +2435,35 @@ export class SparkAgent {
     // time). Refuse before any I/O, with a margin for the seconds a send takes to
     // reach the SSP. An undecodable invoice has no expiry to read; the SDK
     // refuses it.
+    // A retry of an invoice whose earlier attempt is on record: settle that
+    // attempt first, before the expiry, fee and budget checks, which don't
+    // apply to asking about a payment already made (spark-sdk 0.17; review
+    // 2026-12-04, S1-1, S1-5). Only a held Lightning payment comes back here.
+    if (!dryRun) {
+      const prior = this.#lnDedup ? await this.#lnDedup.peek(bolt11).catch(() => null) : null;
+      const priorId = this.#lnDedup ? prior?.transferId : explicitTransferId;
+      if (priorId && (explicitTransferId === undefined || explicitTransferId === priorId)) {
+        const embeddedAmt = invoiceAmountSats(bolt11);
+        const callerAmt = amountSats === undefined ? undefined : toSats(amountSats, "payLightningInvoice", "amountSats");
+        const earlyAmt = embeddedAmt ?? prior?.amountSats ?? callerAmt;
+        const earlyCap = requireNumericOption("payLightningInvoice", "maxFeeSats", maxFeeSats) ?? lightningFeeCap({ amountSats: earlyAmt });
+        const held = await this.#settleEarlierLightningAttempt(bolt11, {
+          transferId: priorId,
+          recordedAmount: prior?.amountSats,
+          callerAmount: embeddedAmt === undefined ? callerAmt : undefined,
+          maxFeeSats: earlyCap,
+        });
+        if (held) {
+          const out = { ...held, ...(this.#lnDedup ? { dedupReused: true } : {}), resumed: true };
+          const settling = rest[LN_SETTLING];
+          if (settling) {
+            Object.assign(settling, { amountSats: earlyAmt, capSats: earlyCap, transferId: priorId });
+            return out;
+          }
+          return Object.assign(out, await this.#lightningFee(out, { amountSats: earlyAmt, capSats: earlyCap, settled: Boolean(out.paymentPreimage), pollMs: LIGHTNING_FEE_POLL_MS }));
+        }
+      }
+    }
     const secondsLeft = invoiceSecondsRemaining(bolt11);
     if (secondsLeft !== null && secondsLeft < LIGHTNING_MIN_INVOICE_SECONDS) {
       const when = secondsLeft <= 0 ? `expired ${Math.ceil(-secondsLeft)} s ago` : `expires in ${Math.floor(secondsLeft)} s`;
@@ -2377,7 +2480,7 @@ export class SparkAgent {
             `Nothing was sent by this call.`,
           {
             settled: null, op: "lightning_pay", invoiceHash: invoicePaymentHash(bolt11) ?? undefined,
-            nextStep: "Nothing was sent by this call, but an earlier attempt to pay this invoice may have gone through: check getTransfers() for it before paying any new invoice for the same thing.",
+            nextStep: `Nothing was sent by this call, but an earlier attempt to pay this invoice may have gone through: check agent.resolveSendOutcome("${earlier.transferId ?? ""}") (or getTransfers()) before paying any new invoice for the same thing.`,
           },
         );
         e.reason = "INVOICE_EXPIRED_AFTER_ATTEMPT";
@@ -2513,7 +2616,7 @@ export class SparkAgent {
       resolved = await this.#lnDedup.idForInvoice(
         bolt11,
         () => generateTransferId().toString(),
-        { explicitId: explicitTransferId },
+        { explicitId: explicitTransferId, ...(invoiceAmt === undefined && amtSats !== undefined ? { amountSats: amtSats } : {}) },
       );
       sdkTransferId = UUID.parse(resolved.transferId);
       dedupKey = invoiceDedupKey(bolt11);
@@ -2561,28 +2664,12 @@ export class SparkAgent {
       throw await this.#closedBeforeSend("payLightningInvoice", spend);
     }
     let result;
-    let resumed = false;
     try {
-      // A retry under the recorded id asks about the held Lightning payment
-      // first (#resumeHeldLightningSend): no new payment when there is one.
-      if (resolved?.reused && typeof this.#wallet.resumeLightningSend === "function") {
-        const held = await this.#resumeHeldLightningSend(bolt11, {
-          transferId: resolved.transferId,
-          maxFeeSats: cap,
-          amountSatsToSend: invoiceAmt === undefined ? amtSats : undefined,
-          invoiceHash: invoicePaymentHash(bolt11) ?? undefined,
-        });
-        if (held instanceof Error) throw held;
-        if (held) {
-          resumed = true;
-          result = held;
-        }
-      }
       // The SDK REQUIRES amountSatsToSend for a zero-amount invoice and REJECTS it
       // for an invoice that carries one — forward the caller's amount only in the
       // amountless case. (Without this, amountless sends fail at payment time even
       // though the fee estimate above accepted the amount.)
-      if (!resumed) result = await this.#wallet.payLightningInvoice({
+      result = await this.#wallet.payLightningInvoice({
         invoice: bolt11,
         maxFeeSats: cap,
         preferSpark: sparkDirect, // false when a hash binds the payment or the caller opted out (above)
@@ -2590,12 +2677,6 @@ export class SparkAgent {
         ...(invoiceAmt === undefined && amtSats !== undefined ? { amountSatsToSend: amtSats } : {}),
       });
     } catch (err) {
-      // From the resume: nothing new was sent, so this attempt's spend goes
-      // (the earlier attempt counted its own).
-      if (err?.[RESUME_MAPPED]) {
-        await spend.undo().catch(() => {});
-        throw err;
-      }
       // "preimage request already exists": the operators refused THIS attempt
       // before creating any transfer, because an earlier payment of this
       // invoice is still open, its sats locked to the SSP or already paid
@@ -2691,7 +2772,17 @@ export class SparkAgent {
       // is a duplicate — the attempt that paid recorded it — so it is undone.
       // A non-reused AlreadyExists (store deleted between attempts?) is a
       // state we can't vouch for, so it falls through to "outcome unknown".
-      if (resolved?.reused && idHeld) {
+      // With no SDK verdict, the operators' duplicate-id text alone isn't
+      // proof: a rolled-back send keeps its id too (review 2026-12-04, D1-7).
+      // resolveSendOutcome has to agree before this reads as settled.
+      let settledVerified = Boolean(outcome);
+      if (resolved?.reused && idHeld && !outcome && typeof this.#wallet.resolveSendOutcome === "function") {
+        const seen = await this.#wallet.resolveSendOutcome(resolved.transferId).catch(() => null);
+        settledVerified = seen?.kind === "committed" || seen?.kind === "idInUse";
+      } else if (!outcome) {
+        settledVerified = true; // an SDK without resolveSendOutcome: as before
+      }
+      if (resolved?.reused && idHeld && settledVerified) {
         await spend.undo().catch(() => {});
         throw annotateError(
           new Error(
@@ -2722,13 +2813,19 @@ export class SparkAgent {
         const embedded = invoiceSparkFallback(bolt11);
         const payer = embedded ? (await this.#invoicePayers([embedded]))?.get(canonicalSparkInvoice(embedded)) : null;
         const invoiceHash = invoicePaymentHash(bolt11) ?? undefined;
-        if (payer?.byThisWallet) {
-          // This wallet paid it: by this attempt (a resent copy) or earlier.
-          if (payer.transferId !== outcome.transferId) await spend.undo().catch(() => {});
+        // This wallet paid it. Under this invoice's own id (this attempt, a
+        // resent copy, or the earlier attempt on record) that settles it;
+        // under another id it was a payment for something else, and says
+        // nothing about this Lightning invoice (review 2026-12-04, S1-6, D1-5).
+        const ownId = payer?.transferId === outcome.transferId || (resolved?.reused && payer?.transferId === resolved.transferId);
+        if (payer?.byThisWallet && ownId) {
+          const byThisCall = payer.transferId === outcome.transferId && !resolved?.reused;
+          if (!byThisCall) await spend.undo().catch(() => {}); // an earlier attempt counted it
           throw annotateError(
             new Error(
               `SparkAgent.payLightningInvoice: this invoice is ALREADY PAID by this wallet's transfer ${payer.transferId} ` +
-                `(the Spark invoice inside it). Nothing new was paid by this call. Don't pay it again by any path.`,
+                `(the Spark invoice inside it). ${byThisCall ? "This call's own send paid it." : "Nothing new was paid by this call."} ` +
+                `Don't pay it again by any path.`,
               { cause: err },
             ),
             "PAYMENT_ALREADY_SETTLED",
@@ -2737,6 +2834,24 @@ export class SparkAgent {
               nextStep: "Treat this invoice as paid: err.transfer is the transfer of this wallet that paid it (its id is err.transferId). Don't pay it again by any path, and don't pay a new invoice for the same thing.",
             },
           );
+        }
+        if (payer?.byThisWallet && !resolved?.reused) {
+          await forgetIfMinted();
+          await spend.undo().catch(() => {});
+          const e = annotateError(
+            new Error(
+              `SparkAgent.payLightningInvoice: the Spark invoice inside this Lightning invoice was already paid by this ` +
+                `wallet's transfer ${payer.transferId}, which wasn't a payment of this Lightning invoice. Nothing was sent by this call.`,
+              { cause: err },
+            ),
+            "INVOICE_INVALID",
+            {
+              field: "bolt11", transfer: payer.transfer,
+              nextStep: "Nothing was sent. err.transfer is an earlier payment of this wallet that paid the Spark invoice inside this one: if it was for this same purchase, the purchase is paid. Otherwise ask the payee for a fresh invoice from them directly, since this one reuses a paid Spark invoice. Don't pay this invoice over Spark again.",
+            },
+          );
+          e.reason = "EMBEDDED_SPARK_INVOICE_PAID";
+          throw e;
         }
         if (payer?.sawSender && !resolved?.reused) {
           // Another wallet paid that Spark invoice, so this attempt, the first
@@ -2787,33 +2902,20 @@ export class SparkAgent {
         method: "payLightningInvoice",
         op: "lightning_pay",
         invoiceHash: invoicePaymentHash(bolt11) ?? undefined,
-        unknownStep: lightningUnknownStep,
+        callerId: resolved?.reused ? resolved.transferId : explicitTransferId,
+        unknownStep: this.#lnDedup ? lightningUnknownStep : lightningUnknownStepNoDedup,
         next: stillDeduped
           ? "Retrying THIS invoice through payLightningInvoice is safe: the dedup store reuses its transferId, so the operators refuse a second payment. For anything else, check agent.getTransfers() first."
           : this.#lnDedup
             ? "This invoice's dedup record no longer holds this attempt's transferId, so even retrying this same invoice may pay twice: check agent.getTransfers() first."
-            : "SPARK_LN_DEDUP is off, so even retrying this same invoice may pay twice: check agent.getTransfers() first.",
+            : "SPARK_LN_DEDUP is off: a retry without that transferId may pay twice.",
       });
     } finally {
       leaveInFlight();
     }
-    if (resumed) {
-      // The resume moved nothing new: this attempt's spend goes.
-      await spend.undo().catch(() => {});
-      // The SSP's answer about the earlier payment. A failed one is over: say
-      // so here, and drop its dead id (as payAndSettle does), or every retry
-      // would resume the same failure.
-      if (isTerminalLightningFailure(result?.status)) {
-        if (resolved && !this.#lnInFlight.get(invoiceDedupKey(bolt11))) {
-          await this.#lnDedup.forget(bolt11, resolved.transferId).catch(() => {});
-        }
-        throw lightningPaymentFailed(result.status, { sendId: result.id, invoiceHash: invoicePaymentHash(bolt11) ?? undefined });
-      }
-    }
     if (!result || typeof result !== "object") return result;
     // A copy, so a frozen SDK result can't lose the fields added here.
     const out = { ...result };
-    if (resumed) out.resumed = true;
     // Surface the dedup verdict: a reused id means this "success" is the
     // ORIGINAL payment's result replayed (Lightning rail), not a new debit —
     // without the flag, a deliberate second pay of the same invoice reads as
@@ -3179,11 +3281,18 @@ export class SparkAgent {
       // ("Total target amount exceeds available balance"), although the tokens
       // already went (ToB review 2026-10-26). Such an error proves nothing.
       const mixed = entries.some((e) => e.type === "tokens") && entries.some((e) => e.type === "sats");
+      // An entry under a caller's transferId is an earlier send's retry: a
+      // failure before sending (too little balance, say) doesn't show that
+      // earlier send unpaid (review 2026-12-04, D1-1).
+      const callerIds = entries.map((x) => x.transferId).filter(Boolean);
       throw await this.#sparkSendFailed(err, spend, {
         method: "fulfillInvoice",
         op: "fulfill_spark_invoice",
-        next: "Check agent.getTransfers() and agent.getTokenTransactions() before paying these invoices again.",
+        next: callerIds.length > 1
+          ? `The entries' transferIds are ${callerIds.join(", ")}: resolve each before paying any of them again.`
+          : "Check agent.getTransfers() and agent.getTokenTransactions() before paying these invoices again.",
         provable: !mixed,
+        callerId: callerIds[0],
       });
     }
     // The SDK does not throw for a refused invoice: it RETURNS the failures.
@@ -3282,16 +3391,24 @@ export class SparkAgent {
           continue;
         }
         const byThisCall = p.transferId === x.transferId;
+        // This call's own transfer is this wallet's, whatever the read says.
+        // A payer that couldn't be read is not "another wallet": who paid
+        // stays unknown, and so does whether this call did (review
+        // 2026-12-04, D1-4).
+        if (!byThisCall && !p.byThisWallet && !p.sawSender) {
+          Object.assign(x, { outcome: "alreadyPaid", paidBy: undefined });
+          continue;
+        }
+        const ours = byThisCall || p.byThisWallet;
         Object.assign(x, {
           outcome: "alreadyPaid",
-          paidBy: p.byThisWallet ? p.transfer : null,
+          paidBy: ours ? p.transfer ?? undefined : null,
           paidByThisCall: byThisCall,
-          ...(p.byThisWallet ? {} : { paidByTransferId: p.transferId }),
+          ...(ours ? {} : { paidByTransferId: p.transferId }),
           verified: true,
           // Another wallet's transfer, or an earlier one of this wallet: this
-          // call can't have paid it. Counted anyway when the payer's transfer
-          // couldn't be read (over-counting is the safe direction).
-          sentNothing: !byThisCall && (p.byThisWallet || p.sawSender),
+          // call can't have paid it.
+          sentNothing: !byThisCall,
         });
       }
       const report = (x) => {
@@ -3304,9 +3421,11 @@ export class SparkAgent {
       // Every invoice already paid, and the operators say by which transfer.
       if (paid.length === 0 && tagged.every((x) => x.outcome === "alreadyPaid" && x.verified)) {
         const byThisCall = tagged.some((x) => x.paidByThisCall);
-        const who = (x) => x.paidBy
-          ? `${x.invoice.slice(0, 20)}… was paid by this wallet's transfer ${x.paidBy.id}${x.paidByThisCall ? " (this call's)" : ""}`
-          : `${x.invoice.slice(0, 20)}… was paid by another wallet's transfer ${x.paidByTransferId}`;
+        const who = (x) => x.paidByThisCall
+          ? `${x.invoice.slice(0, 20)}… was paid by this call's own transfer ${x.transferId}`
+          : x.paidBy
+            ? `${x.invoice.slice(0, 20)}… was paid by this wallet's transfer ${x.paidBy.id}`
+            : `${x.invoice.slice(0, 20)}… was paid by another wallet's transfer ${x.paidByTransferId}`;
         const err = annotateError(
           new Error(
             `SparkAgent.fulfillInvoice: ${tagged.length === 1 ? "this invoice is" : "these invoices are"} ALREADY PAID — the operators ` +

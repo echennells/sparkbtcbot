@@ -22,7 +22,8 @@ Every error this package raises (`SparkAgent`'s methods, the `lib/` exports and 
 
 - **`code`**: a stable name from the table below. Errors keep their class, so `instanceof` checks still work, and an SDK error that passes through is labelled in place, its `cause` and `originalError` untouched.
 - **`retryable`**:
-  - `"yes"`: proven that nothing happened and nothing is pending. The same call again is safe; pause first, and tell the user if it keeps failing.
+  - `"yes"`: proven that nothing happened and nothing is pending. The same call again is safe; pause before every retry (`LIGHTNING_PAYMENT_FAILED` with `fundsReturned: true` included), bound the number of tries, and tell the user if it keeps failing.
+  - No `retryable` field: the error didn't come from this package (a bug, a raw SDK call). Treat it as `"check-first"`, never as a retry.
   - `"no"`: the same call fails the same way. The input, a setting or the state has to change first. A guard (the allowlist, the spending limits, `maxAmountSats`, `maxFeeSats`, a budget) changes only on the user's own message, sent after you told them what was refused.
   - `"check-first"`: money may have moved, out or in. Do the check `nextStep` names before anything else, and never pay by another route (a new invoice, another method, the raw SDK) to make sure.
 - **Decide from `retryable`, not from a list of codes you keep.** One code can carry different values: `LIGHTNING_PAYMENT_FAILED` is `"yes"` only with `fundsReturned: true`, and `INVOICE_EXPIRED` is `"check-first"` when `SPARK_LN_DEDUP` is off. Read `code` to tell the user what happened, not to decide whether to try again.

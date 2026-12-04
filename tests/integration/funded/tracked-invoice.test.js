@@ -100,15 +100,18 @@ describeFunded("tracked invoices (REGTEST, real Lightning payments)", () => {
   // A retry after an unclear outcome can arrive once the invoice has expired;
   // the first attempt is on record in the dedup store, and here it really did
   // pay. The refusal must say so, not "ask the payee for a new invoice".
-  it("paying an invoice again after it expired is PAYMENT_COMMITTED when an earlier attempt is on record; nothing is locked", async () => {
+  it("paying an invoice again after it expired returns the earlier payment's own result (spark-sdk 0.17 resume); nothing new is paid or locked", async () => {
     const shop = await newShop();
     const order = await shop.agent.createTrackedInvoice(PRICE, "order-again", { expirySeconds: 40 });
     expect(await payer.payAndSettle(order.invoice, { maxAmountSats: PRICE + 10 })).toMatchObject({ settled: true });
     while (Date.parse(order.expiresAt) - Date.now() > 25_000) await sleep(1_000); // inside the 30 s margin
     const before = (await payerWallet.getBalance()).satsBalance;
-    await expect(payer.payLightningInvoice(order.invoice, { maxAmountSats: PRICE + 10 })).rejects.toMatchObject({
-      code: "PAYMENT_COMMITTED", reason: "INVOICE_EXPIRED_AFTER_ATTEMPT", settled: null,
-    });
+    // The retry settles the earlier attempt first, before the expiry check:
+    // the SSP's answer for that payment, preimage and all. Before 0.17 this
+    // was PAYMENT_COMMITTED (INVOICE_EXPIRED_AFTER_ATTEMPT), "check getTransfers()".
+    const again = await payer.payLightningInvoice(order.invoice, { maxAmountSats: PRICE + 10 });
+    expect(again).toMatchObject({ resumed: true, dedupReused: true, status: "TRANSFER_COMPLETED" });
+    expect(again.paymentPreimage).toMatch(/^[0-9a-f]{64}$/);
     await sleep(3_000);
     const after = (await payerWallet.getBalance()).satsBalance;
     expect({ available: after.available, owned: after.owned }).toEqual({ available: before.available, owned: before.owned });

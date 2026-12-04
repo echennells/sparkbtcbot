@@ -137,9 +137,9 @@ export interface InvoiceStatus {
 export interface SendOutcomeResult {
   transferId: string;
   /**
-   * committed: it went through (after a restart the SDK can check only the sender, so an id used for two payments reads as whichever holds it).
+   * committed: it went through (after a restart the SDK can check only the sender, so an id used for two payments reads as whichever holds it). For a Lightning payment: the SSP claimed its sats, which it does only after paying the invoice.
    * idInUse: a committed send of this wallet holds the id (`transfer`); if that is this payment, it was paid.
-   * notSent: it won't complete; a new attempt needs a new transferId or none.
+   * notSent: it won't complete (a Lightning payment: its sats came back). A new attempt needs a new transferId or none; payLightningInvoice on the same invoice drops the old dedup id and pays anew.
    * unknown: still can't be told. About two minutes after the failure, send exactly the same payment again under this transferId: that is what settles it (a send no operator stored stays unknown for good).
    * Answers only for this wallet's sends: after a rotation, check a pre-rotation id with `sparkbtcbot rotate --check-old`.
    */

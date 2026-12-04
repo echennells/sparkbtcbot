@@ -22,7 +22,8 @@ import {
 import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
 import { writeLimits } from "../../lib/spending-limits.js";
 import { testSparkAddress, testSparkInvoice, TEST_IDENTITY_PUBKEY } from "../helpers/spark-address.js";
-import { freshInvoice } from "../helpers/bolt11.js";
+import { freshInvoice, amountlessInvoice } from "../helpers/bolt11.js";
+import { createTransferIdStore } from "../../lib/transfer-ids.js";
 import { invoiceSparkFallback } from "../../lib/bolt11.js";
 import { secp256k1 } from "@noble/curves/secp256k1";
 
@@ -484,6 +485,136 @@ describe("spark-sdk 0.17: a Lightning payment whose outcome is unknown, and the 
   });
 });
 
+describe("a retry settles the earlier attempt first (review 2026-12-04)", () => {
+  const noSwap = () => new SparkValidationError("No Lightning swap from this wallet under the transfer id. The SSP was not asked", { field: "transferId" });
+  const unanswered = (n = 1) => { let k = 0; return vi.fn(async (p) => { if (++k <= n) throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("SSP gave no answer")); return { id: "ln-new", paymentPreimage: "00".repeat(32) }; }); };
+
+  it("notSent: the dead id goes, and the same call pays anew under a new id", async () => {
+    const wallet = mkWallet({ payLightningInvoice: unanswered(1), resumeLightningSend: vi.fn(), resolveSendOutcome: vi.fn(async () => ({ kind: "notSent" })) });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    const first = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    const r = await agent.payLightningInvoice(inv, { maxAmountSats: 3000 });
+    expect(wallet.resolveSendOutcome).toHaveBeenCalledWith(first.transferId);
+    expect(wallet.resumeLightningSend).not.toHaveBeenCalled();
+    expect(String(wallet.payLightningInvoice.mock.calls[1][0].transferId)).not.toBe(first.transferId);
+    expect(r).toMatchObject({ id: "ln-new", dedupReused: false });
+  });
+
+  it("notSent with SPARK_LN_DEDUP off and the caller's id: LIGHTNING_PAYMENT_FAILED, sats back, call again without that id", async () => {
+    process.env.SPARK_LN_DEDUP = "off";
+    try {
+      const wallet = mkWallet({ resolveSendOutcome: vi.fn(async () => ({ kind: "notSent" })), resumeLightningSend: vi.fn() });
+      const err = await caught(async () => new SparkAgent(wallet, NET).payLightningInvoice(await invoice2000(), { maxAmountSats: 3000, transferId: ID }));
+      expect(err).toMatchObject({ code: "LIGHTNING_PAYMENT_FAILED", fundsReturned: true, retryable: "yes", transferId: ID });
+      expect(err.nextStep).toMatch(/without transferId/);
+      expect(wallet.payLightningInvoice).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.SPARK_LN_DEDUP;
+    }
+  });
+
+  it("with SPARK_LN_DEDUP off and the caller's id, a held payment is resumed too", async () => {
+    process.env.SPARK_LN_DEDUP = "off";
+    try {
+      const wallet = mkWallet({ resumeLightningSend: vi.fn(async () => ({ id: "ln-held", status: "LIGHTNING_PAYMENT_INITIATED" })) });
+      const r = await new SparkAgent(wallet, NET).payLightningInvoice(await invoice2000(), { maxAmountSats: 3000, transferId: ID });
+      expect(r).toMatchObject({ id: "ln-held", resumed: true });
+      expect(wallet.payLightningInvoice).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.SPARK_LN_DEDUP;
+    }
+  });
+
+  it("the resume comes before the fee estimate and the budget, which don't apply to a payment already made", async () => {
+    process.env.SPARK_DAILY_BUDGET_SATS = "2500"; // room for one attempt, not two
+    const wallet = mkWallet({ payLightningInvoice: unanswered(1), resumeLightningSend: vi.fn(async () => ({ id: "ln-held", status: "LIGHTNING_PAYMENT_INITIATED" })) });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    wallet.getLightningSendFeeEstimate.mockImplementation(async () => { throw new Error("SSP down"); });
+    const r = await agent.payLightningInvoice(inv, { maxAmountSats: 3000 });
+    expect(r).toMatchObject({ resumed: true });
+  });
+
+  it("the resume answers even after the invoice expired", async () => {
+    const expired = freshInvoice((await invoice2000()), Math.floor(Date.now() / 1000) - 7 * 86400);
+    const store = createTransferIdStore({ dir: process.env.SPARK_LN_DEDUP_PATH });
+    const { transferId } = await store.idForInvoice(expired, () => OTHER_ID);
+    const wallet = mkWallet({ resumeLightningSend: vi.fn(async () => ({ id: "ln-held", status: "TRANSFER_COMPLETED", paymentPreimage: "00".repeat(32) })) });
+    const r = await new SparkAgent(wallet, NET).payLightningInvoice(expired, { maxAmountSats: 3000 });
+    expect(wallet.resumeLightningSend).toHaveBeenCalledWith(expect.objectContaining({ transferId }));
+    expect(r).toMatchObject({ resumed: true, status: "TRANSFER_COMPLETED" });
+  });
+
+  it("an amountless invoice resumes with the earlier attempt's amount, and a different amount is refused", async () => {
+    const inv = amountlessInvoice(await invoice2000());
+    const wallet = mkWallet({ payLightningInvoice: unanswered(1), resumeLightningSend: vi.fn(async () => ({ id: "ln-held", status: "LIGHTNING_PAYMENT_INITIATED" })) });
+    const agent = new SparkAgent(wallet, NET);
+    await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000, amountSats: 1000 }));
+    const err = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000, amountSats: 990 }));
+    expect(err).toMatchObject({ code: "AMOUNT_MISMATCH", field: "amountSats" });
+    expect(err.nextStep).toMatch(/amountSats: 1000/);
+    await agent.payLightningInvoice(inv, { maxAmountSats: 3000, amountSats: 1000 });
+    expect(wallet.resumeLightningSend).toHaveBeenCalledWith(expect.objectContaining({ amountSatsToSend: 1000 }));
+  });
+
+  it("the operators' duplicate-id text alone isn't \"settled\": resolveSendOutcome has to agree", async () => {
+    for (const [verdict, code] of [["unknown", "PAYMENT_COMMITTED"], ["committed", "PAYMENT_ALREADY_SETTLED"]]) {
+      process.env.SPARK_LN_DEDUP_PATH = await mkdtemp(join(dir, "ln-dedup-"));
+      let n = 0;
+      const wallet = mkWallet({
+        payLightningInvoice: vi.fn(async (p) => {
+          if (++n === 1) throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("x"));
+          throw new SparkRequestError("Failed to initiate preimage swap", { error: new Error(`ALREADY_EXISTS: transfer ${p.transferId} cannot be matched to this request`) });
+        }),
+        resumeLightningSend: vi.fn(async () => { throw noSwap(); }),
+        resolveSendOutcome: vi.fn(async () => ({ kind: verdict })),
+      });
+      const agent = new SparkAgent(wallet, NET);
+      const inv = await invoice2000();
+      await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+      const err = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+      expect(err.code).toBe(code);
+    }
+  });
+
+  it("a retry under the recorded id that fails before sending is EARLIER_SEND_UNRESOLVED, not \"nothing was sent\"", async () => {
+    let n = 0;
+    const wallet = mkWallet({
+      payLightningInvoice: vi.fn(async (p) => {
+        if (++n === 1) throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("x"));
+        throw new SparkValidationError("Total target amount exceeds available balance");
+      }),
+      resumeLightningSend: vi.fn(async () => { throw noSwap(); }),
+    });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    const first = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    const err = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", reason: "EARLIER_SEND_UNRESOLVED", transferId: first.transferId });
+  });
+
+  it("with SPARK_LN_DEDUP off, the unknown step says to pass the transferId, and never \"can't pay twice\"", async () => {
+    process.env.SPARK_LN_DEDUP = "off";
+    try {
+      const wallet = mkWallet({ payLightningInvoice: unanswered(1) });
+      const err = await caught(async () => new SparkAgent(wallet, NET).payLightningInvoice(await invoice2000(), { maxAmountSats: 3000 }));
+      expect(err.code).toBe("PAYMENT_COMMITTED");
+      expect(err.nextStep).toContain(`transferId: "${err.transferId}"`);
+      expect(err.nextStep).not.toMatch(/can't pay twice/);
+    } finally {
+      delete process.env.SPARK_LN_DEDUP;
+    }
+  });
+
+  it("fulfillInvoice: a retry under an entry's transferId that fails before sending is EARLIER_SEND_UNRESOLVED", async () => {
+    const wallet = mkWallet({ fulfillSparkInvoice: vi.fn(async () => { throw new SparkValidationError("Total target amount exceeds available balance"); }) });
+    const err = await caught(() => new SparkAgent(wallet, NET).fulfillInvoice([{ invoice: satsInvoice(100, 1), transferId: ID }]));
+    expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", reason: "EARLIER_SEND_UNRESOLVED", transferId: ID });
+  });
+});
+
 describe("fulfillInvoice: transferIds and spark-sdk 0.16 outcomes", () => {
   it("passes each sats invoice's transferId to the SDK; refuses one on a token invoice, a duplicate, or a bad one", async () => {
     const wallet = mkWallet();
@@ -619,14 +750,36 @@ describe("an invoice that is already paid (spark-sdk 0.16 leaves it unknown)", (
     expect(await spent(agent)).toBe(before);
   });
 
-  it("the paying transfer can't be read (another wallet's private one): still paid, but the spend stays counted", async () => {
+  it("the paying transfer can't be read: paid, payer unknown (not \"another wallet\"), PAYMENT_COMMITTED, the spend counted", async () => {
     const inv = satsInvoice(100, 1);
     const wallet = mkWallet({ fulfillSparkInvoice: fulfilling(inv, paidRefusal(ID)), ...operators(inv, OTHER_ID, null) });
     const agent = new SparkAgent(wallet, NET);
     const before = await spent(agent);
     const err = await caught(() => agent.fulfillInvoice([{ invoice: inv }]));
-    expect(err).toMatchObject({ code: "PAYMENT_ALREADY_SETTLED", failed: [{ paidBy: null, paidByTransferId: OTHER_ID }] });
+    expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", failed: [{ outcome: "alreadyPaid", paidBy: undefined }] });
+    expect(err.message).not.toMatch(/another wallet/);
     expect(await spent(agent)).toBe(before + 100);
+  });
+
+  it("paid by this call's own id but unreadable: settled by this call, never also \"another wallet\"", async () => {
+    const inv = satsInvoice(100, 1);
+    const wallet = mkWallet({ fulfillSparkInvoice: fulfilling(inv, paidRefusal(ID)), ...operators(inv, ID, null) });
+    const err = await caught(() => new SparkAgent(wallet, NET).fulfillInvoice([{ invoice: inv }]));
+    expect(err).toMatchObject({ code: "PAYMENT_ALREADY_SETTLED", failed: [{ paidByThisCall: true }] });
+    expect(err.failed[0].paidBy).not.toBeNull();
+    expect(err.message).toMatch(/this call's own transfer/);
+    expect(err.message).not.toMatch(/another wallet/);
+  });
+
+  it("reads the payer from senders, the SDK's authoritative field", async () => {
+    const inv = satsInvoice(100, 1);
+    const wallet = mkWallet({
+      fulfillSparkInvoice: fulfilling(inv, paidRefusal(ID)),
+      ...operators(inv, OTHER_ID, SOMEONE),
+      getTransfer: vi.fn(async () => ({ ...walletTransfer({ id: OTHER_ID }), senderIdentityPublicKey: SOMEONE, senders: [{ identityPublicKey: ME }] })),
+    });
+    const err = await caught(() => new SparkAgent(wallet, NET).fulfillInvoice([{ invoice: inv }]));
+    expect(err).toMatchObject({ code: "PAYMENT_ALREADY_SETTLED", failed: [{ paidBy: { id: OTHER_ID } }] });
   });
 
   it("paid by this very send (a resent copy committed): settled, and the spend stays counted", async () => {
@@ -675,14 +828,31 @@ describe("an invoice that is already paid (spark-sdk 0.16 leaves it unknown)", (
       expect(embedded).toMatch(/^sparkrt1/);
     });
 
-    it("paid by this wallet: PAYMENT_ALREADY_SETTLED naming that transfer; this attempt's spend undone", async () => {
+    it("paid by this wallet under another id (a payment for something else): not this invoice paid; INVOICE_INVALID naming it", async () => {
       const wallet = paying(operators(embedded, OTHER_ID, ME));
       const agent = new SparkAgent(wallet, NET);
       const before = await spent(agent);
       const err = await caught(() => agent.payLightningInvoice(embeddingInvoice(), { maxAmountSats: 3000 }));
-      expect(err).toMatchObject({ code: "PAYMENT_ALREADY_SETTLED", transferId: OTHER_ID, transfer: { id: OTHER_ID } });
+      expect(err).toMatchObject({ code: "INVOICE_INVALID", reason: "EMBEDDED_SPARK_INVOICE_PAID", transfer: { id: OTHER_ID } });
+      expect(err.message).toMatch(/wasn't a payment of this Lightning invoice/);
       expect(wallet.querySparkInvoices).toHaveBeenCalledWith([embedded]);
       expect(await spent(agent)).toBe(before);
+    });
+
+    it("paid by this attempt's own id (a resent copy committed): PAYMENT_ALREADY_SETTLED, this call's send, spend kept", async () => {
+      let payingId;
+      const wallet = paying({
+        querySparkInvoices: vi.fn(async () => finalized(embedded, payingId)),
+        getIdentityPublicKey: vi.fn(async () => ME),
+        getTransfer: vi.fn(async () => ({ ...walletTransfer({ id: payingId }), senderIdentityPublicKey: ME })),
+      });
+      wallet.payLightningInvoice = vi.fn(async (p) => { payingId = String(p.transferId); throw paidRefusal(payingId); });
+      const agent = new SparkAgent(wallet, NET);
+      const before = await spent(agent);
+      const err = await caught(() => agent.payLightningInvoice(embeddingInvoice(), { maxAmountSats: 3000 }));
+      expect(err).toMatchObject({ code: "PAYMENT_ALREADY_SETTLED", transferId: payingId });
+      expect(err.message).toMatch(/This call's own send paid it/);
+      expect(await spent(agent)).toBeGreaterThan(before);
     });
 
     it("paid by another wallet: INVOICE_INVALID (EMBEDDED_SPARK_INVOICE_PAID), nothing sent, the Lightning rail offered", async () => {

@@ -688,7 +688,7 @@ export interface AgentError<C extends AgentErrorCode = AgentErrorCode> extends E
    * TRANSFER_ID_CONFLICT: the id the caller passed.
    */
   transferId?: string;
-  /** PAYMENT_ALREADY_SETTLED and TRANSFER_ID_CONFLICT from a Spark send: the committed transfer of this wallet that holds the id or paid the invoice. */
+  /** PAYMENT_ALREADY_SETTLED and TRANSFER_ID_CONFLICT from a Spark send: the committed transfer of this wallet that holds the id or paid the invoice. INVOICE_INVALID with reason EMBEDDED_SPARK_INVOICE_PAID: this wallet's earlier transfer that paid the Spark invoice inside the Lightning invoice. */
   transfer?: SendOutcomeTransfer | null;
   /** PAYMENT_COMMITTED: why (PaymentCommittedError lists the values). INVOICE_INVALID from payLightningInvoice: EMBEDDED_SPARK_INVOICE_PAID when another wallet already paid the Spark invoice inside it. */
   reason?: string;
@@ -847,9 +847,10 @@ export class PaymentCommittedError extends Error implements AgentError<"PAYMENT_
    * sending, so this call sent nothing but that earlier send may have paid;
    * EMBEDDED_SPARK_INVOICE_PAID when the Spark invoice inside a Lightning invoice is
    * already paid and which transfer paid it couldn't be read.
-   * LIGHTNING_SEND_REFUSED (payLightningInvoice, spark-sdk 0.17) when Spark's Lightning
-   * service refused the payment after the sats were handed over: almost certainly not
-   * paid, but its sats stay held until resolveSendOutcome(transferId) says notSent.
+   * LIGHTNING_SEND_REFUSED (payLightningInvoice, spark-sdk 0.17, SPARK_LN_DEDUP off and no
+   * transferId only: under any caller id the SDK reports a refusal as unknown) when Spark's
+   * Lightning service refused the payment after the sats were handed over: almost certainly
+   * not paid, but its sats stay held until resolveSendOutcome(transferId) says notSent.
    */
   reason?:
     | "L402_PASS_REFUSED"
