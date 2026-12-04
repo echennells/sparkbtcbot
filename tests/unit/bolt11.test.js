@@ -6,7 +6,28 @@ import {
   paymentHashMatches,
   invoiceSecondsRemaining,
   invoiceIsExpired,
+  invoiceSparkFallback,
 } from "../../lib/bolt11.js";
+import { decodeSparkAddress, getNetworkFromSparkAddress } from "@buildonspark/spark-sdk";
+import { bech32 } from "@scure/base";
+import { freshInvoice } from "../helpers/bolt11.js";
+
+// Rebuild a BOLT11 with its `f` (fallback, type 9) fields rewritten by `edit`
+// (a list of each field's data words in, a list out), re-signed by freshInvoice.
+function withFallbacks(bolt11, edit) {
+  const { prefix, words } = bech32.decode(bolt11, 10_000);
+  const tagged = words.slice(7, words.length - 104);
+  const kept = [];
+  const fs = [];
+  for (let i = 0; i < tagged.length;) {
+    const len = tagged[i + 1] * 32 + tagged[i + 2];
+    const field = tagged.slice(i, i + 3 + len);
+    if (tagged[i] === 9) fs.push(field.slice(3)); else kept.push(...field);
+    i += 3 + len;
+  }
+  const fields = edit(fs).flatMap((d) => [9, Math.floor(d.length / 32), d.length % 32, ...d]);
+  return freshInvoice(bech32.encode(prefix, [...words.slice(0, 7), ...kept, ...fields, ...words.slice(words.length - 104)], 10_000));
+}
 
 // A 7-day-expiry invoice from a live 2026-08-04 test (timestamp 1785852311,
 // expiry 604800). Used to pin the expiry helpers at a known point in time.
@@ -104,5 +125,32 @@ describe("invoiceSecondsRemaining / invoiceIsExpired", () => {
     expect(rem).toBeGreaterThan(604000);
     expect(rem).toBeLessThanOrEqual(604800);
     expect(rem).toBeLessThan(700000); // NOT ~1.79e9 (would be ts+expiry if absolute)
+  });
+});
+
+// Two REGTEST invoices made 2026-11-28 by createLightningInvoice, one with
+// includeSparkInvoice (fallback version 31) and one with includeSparkAddress
+// (the key in a route hint, no invoice).
+describe("invoiceSparkFallback", () => {
+  const WITH_INVOICE = "lnbcrt12340n1p4s4ah0pp53f9vn22hp3s5ccl29ulq8a9ehdxw7hwz06kwpcemj4etuc7x4t0ssp5dcaztc44sqg049y6qrnpx7krskvy96wz2achrfkzk9t7768ay54qxqzjcnp4qtlyk6hxw5h4hrdfdkd4nh2rv0mwyyqvdtakr3dv6m4vvsmfshvg6rzjqgp0s738klwqef7yr8yu54vv3wfuk4psv46x5laf6l6v5x4lwwahvqqqqrusum7gtyqqqqqqqqqqqqqq9qfv9lwdcxzuntwf6rzur8wdehsemnvucxsdphwquksared568yap5wy6x2dp4v3jx5wt6w5ekkvm3v4mkx6nhd36x5cmdveuhwcfhw4uh5un6vah8xum3va485ut3xeukw6e4x34xk6pevd6nv6m4wda8gar28qc8v7twx4e8zem9dejny6rtw9u85un3xq68wwfnw9mrxutc0fux5urev3uhqamtw4urwafevah8gwt50pnxumtwx3k82vekxp68xd3e0g68v7new3ehzcmxd43kc7nvxe4hvemww9hrxmrgv34x2cfsv3khzdtk09jx5cmsxdarw7rsdf4rgeesvauk2urkwvexgct8vuek2ctn0pa85umjddmkzmtswdmkc6m2x4eqcqzpudqgwpex7cn99qyyssqv59kytsv0z35hr0ntv8zk2x9t4zdj3lkn3h9kv7nvqaapahgxw29r2vre3y4c5meqwx7yuyzy7fj52lm5pxekxjsknhhd2t36e3t5sqqnkq3pf";
+  const WITH_ADDRESS = "lnbcrt12340n1p4s4ah0pp5euhadzgj4ann5e8zn669nwzp79wmad9vnvndalg80hu4kacp8jvssp5n5rtcl27tgcsuye3qe0qt4rw2c9ze5703gtqm3guqg3er8pj7glsxqzjcnp4qtlyk6hxw5h4hrdfdkd4nh2rv0mwyyqvdtakr3dv6m4vvsmfshvg6rzjqgp0s738klwqef7yr8yu54vv3wfuk4psv46x5laf6l6v5x4lwwahvqqqqrusum7gtyqqqqqqqqqqqqqq9qrzjqv3qsl0tuztwkfh2xh2ptntg6my29erdzpja3ya7h93kjgamacgy8apyqr6zgqqqq8hxk2qqae4jsqyugqcqzpudqgwpex7cn99qyyssqwhgk9clsmxwq20mau2zcgqzrz8r79vj3pqdthwnuy095u5378j5yd8pmlq4zs4fd0sxqnhval4uum0m4vjp04j8zl4zkh6rcnnhv39cqw0hrdh";
+  it("reads the Spark invoice the SDK would pay, amount and all", () => {
+    const s = invoiceSparkFallback(WITH_INVOICE);
+    expect(s).toMatch(/^sparkrt1/);
+    const fields = decodeSparkAddress(s, getNetworkFromSparkAddress(s)).sparkInvoiceFields;
+    expect(fields.paymentType).toMatchObject({ type: "sats", amount: 1234 });
+  });
+  it("is null for an address fallback, no fallback, or garbage", () => {
+    expect(invoiceSparkFallback(WITH_ADDRESS)).toBeNull();
+    expect(invoiceSparkFallback(INVOICE_7D_EXPIRY)).toBeNull();
+    expect(invoiceSparkFallback("lnbc1nope")).toBeNull();
+    expect(invoiceSparkFallback(undefined)).toBeNull();
+  });
+  it("reads only version 31 (a Spark invoice), and the LAST fallback field, as the SDK pays", () => {
+    const real = invoiceSparkFallback(WITH_INVOICE);
+    expect(invoiceSparkFallback(withFallbacks(WITH_INVOICE, (fs) => fs))).toBe(real); // the rebuild itself keeps it
+    expect(invoiceSparkFallback(withFallbacks(WITH_INVOICE, ([d]) => [[0, ...d.slice(1)]]))).toBeNull();
+    expect(invoiceSparkFallback(withFallbacks(WITH_INVOICE, ([d]) => [[0, ...d.slice(1)], d]))).toBe(real);
+    expect(invoiceSparkFallback(withFallbacks(WITH_INVOICE, ([d]) => [d, [0, ...d.slice(1)]]))).toBeNull();
   });
 });

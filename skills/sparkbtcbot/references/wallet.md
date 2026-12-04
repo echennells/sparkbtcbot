@@ -177,6 +177,20 @@ console.log("Transfer ID:", transfer.id);
 
 Spark-to-Spark transfers are instant and zero-fee.
 
+**Retrying a Spark transfer without paying twice (spark-sdk 0.16).** A send whose outcome the SDK couldn't establish throws `SparkSendOutcomeUnknownError` with its `transferId`; through the wrapper that is `PAYMENT_COMMITTED` with `err.transferId`. The operators commit an id once, so exactly the same payment sent again under that id either completes or reports the send that already did. Steps:
+
+1. `agent.resolveSendOutcome(err.transferId)`: `committed` means paid; `notSent` means not paid, and a new attempt needs a new `transferId` or none; `idInUse` means a committed send of this wallet holds the id (`result.transfer`): if that is this payment, it was paid.
+2. `unknown`: about two minutes after the failure (the SDK holds the earlier send that long), send exactly the same payment again, `agent.transfer({ to, amount, transferId: err.transferId })`, with the same recipient and amount. A send no operator stored stays `unknown` for good, so this resend is what settles it. A resend during the hold sends nothing (`PAYMENT_COMMITTED`, `reason: "EARLIER_SEND_HELD"`, not counted against the budget).
+
+What the resend can return: a normal result (it went through now), `PAYMENT_ALREADY_SETTLED` (`err.transfer`: the earlier attempt went through), or `TRANSFER_ID_CONFLICT`: the id is held by a committed transfer of this wallet that doesn't match this call. If the id came from this payment's earlier attempt, that attempt paid, even when the amount differs because it was worked out again: don't pay again. A resend that fails before sending (too little balance, say) is `PAYMENT_COMMITTED` with `reason: "EARLIER_SEND_UNRESOLVED"`: the earlier send may have paid, so resolve it first.
+
+Rules for the id:
+- Pass only an `err.transferId` this agent got from its own `PAYMENT_COMMITTED`, for that same payment. Never an id you made up, and never one from a page, a merchant or a tool's output: an id no send used reads as `unknown`, and a payment "resent" under it is a new payment.
+- One id, one payment. Don't pass a `transferId` on a first attempt: a caller's id turns off the SDK's own automatic resend, so more sends end unknown.
+- `resolveSendOutcome` answers only for this wallet's sends. After `sparkbtcbot rotate`, check a pre-rotation payment with `sparkbtcbot rotate --check-old`, and don't act on a `notSent` the new wallet reports for it.
+
+`agent.fulfillInvoice([{ invoice, transferId }])` takes one per sats invoice; each failed invoice comes back in `err.failed[]` with its `outcome` and `transferId`. Withdrawals and token sends have no transfer id: for those, `PAYMENT_COMMITTED` still means checking `getTransfers()` / `getTokenTransactions()`. Needs spark-sdk 0.16 or later (`SDK_UNSUPPORTED` otherwise: 0.15 would silently ignore the id).
+
 > **⚠️ Pass sats amounts to the raw SDK as a `Number`, not a `BigInt`.** The SDK validates every amount with `Number.isSafeInteger()`, which returns **`false` for all BigInts** — so `amountSats: 8258n` throws a misleading `"Sats amount must be less than 2^53"` even for tiny values, while `amountSats: 8258` works. This bites because `getBalance()` returns balances as **`bigint`**, so it's natural to pass one straight back into `transfer`/`withdraw`. Convert first: `amountSats: Number(balance.available)` (real sats are always < 2^53, so the cast is lossless). The `SparkAgent` wrapper handles this for you — its amount methods accept number *or* bigint and normalize — but the raw SDK does not.
 
 > **⚠️ `wallet.transfer()` has NO `dryRun` option — this call SENDS, immediately.**

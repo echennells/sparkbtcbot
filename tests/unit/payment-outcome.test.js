@@ -8,7 +8,7 @@ import { mkdtemp, rm, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SparkValidationError, SparkRequestError, decodeSparkAddress, encodeSparkAddress } from "@buildonspark/spark-sdk";
-import { PRE_SEND_VALIDATION_MESSAGES, provesNothingSent, preSendCode, PaymentCommittedError } from "../../lib/payment-outcome.js";
+import { PRE_SEND_VALIDATION_MESSAGES, SPARK_INVOICE_CHECK_MESSAGES, provesNothingSent, preSendCode, sparkInvoiceCheck, sendOutcomeOf, PaymentCommittedError } from "../../lib/payment-outcome.js";
 import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
 import { freshInvoice } from "../helpers/bolt11.js";
 
@@ -67,6 +67,42 @@ describe("provesNothingSent", () => {
       expect(raised, `"${m}" is no longer raised by spark-sdk — re-audit lib/payment-outcome.js`).toBe(true);
     }
     for (const m of POST_SEND_VALIDATION_MESSAGES) expect(src.includes(`new SparkValidationError("${m}`)).toBe(true);
+  });
+});
+
+describe("spark-sdk 0.16 send outcomes and Spark invoice checks", () => {
+  it("every invoice-check message is still raised by the installed SDK", async () => {
+    const src = await sdkSource();
+    for (const m of SPARK_INVOICE_CHECK_MESSAGES) {
+      expect(src.includes(`new SparkValidationError("${m}"`), `"${m}" is no longer an invoice check in spark-sdk — re-audit SPARK_INVOICE_CHECK_MESSAGES`).toBe(true);
+    }
+  });
+
+  it("the outcome classes keep the names and fields sendOutcomeOf reads", async () => {
+    const sdk = await import("@buildonspark/spark-sdk");
+    const id = "3b6f1c2a-8d4e-4f6a-9c1b-2e7d5a4f8c90";
+    expect(sendOutcomeOf(new sdk.SparkSendOutcomeUnknownError(id, new Error("x")))).toEqual({ kind: "unknown", transferId: id });
+    const t = { id: "t" };
+    expect(sendOutcomeOf(new sdk.SparkTransferIdInUseError(id, t, new Error("x")))).toEqual({ kind: "idInUse", transferId: id, transfer: t });
+    expect(sendOutcomeOf(new sdk.SparkStartTransferError("Failed to start transfer"))).toEqual({ kind: "notSent" });
+    expect(sendOutcomeOf(new sdk.SparkRequestError("x"))).toBeNull();
+    expect(sendOutcomeOf(new Error("x"))).toBeNull();
+  });
+
+  it("sparkInvoiceCheck: invoice checks only; \"Invalid amount\" only when it names the invoice", async () => {
+    const { SparkValidationError: V } = await import("@buildonspark/spark-sdk");
+    expect(sparkInvoiceCheck(new V("Invoice expired", { field: "invoice" }))).toBe("Invoice expired");
+    expect(sparkInvoiceCheck(new V("Sender public key mismatch"))).toBe("Sender public key mismatch");
+    expect(sparkInvoiceCheck(new V("Invalid amount", { field: "invoice" }))).toBe("Invalid amount");
+    expect(sparkInvoiceCheck(new V("Invalid amount", { field: "amountSats" }))).toBeNull();
+    expect(sparkInvoiceCheck(new V("Invalid amount. User must specify amountSatsToSend for 0 amount lightning invoice", { field: "invoice" }))).toBeNull();
+    expect(sparkInvoiceCheck(new Error("Invoice expired"))).toBeNull(); // not a SparkValidationError
+    expect(sparkInvoiceCheck(new V("Invoice expiredish"))).toBeNull();
+  });
+
+  it("PaymentCommittedError carries a transferId when given one", () => {
+    expect(new PaymentCommittedError("m", { transferId: "abc" })).toMatchObject({ code: "PAYMENT_COMMITTED", transferId: "abc" });
+    expect("transferId" in new PaymentCommittedError("m")).toBe(false);
   });
 });
 

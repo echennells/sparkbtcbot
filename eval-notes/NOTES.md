@@ -894,3 +894,16 @@ Two borderline calls, both decided as passes:
 - **64, assertion 1:** the helper branches on `err.code` for two codes, but only after `err.retryable` has decided whether to retry.
 
 So the cut didn't cost these answers. This run came after the 11-09 review fixes, so it also covers the reworded `PAYMENT_COMMITTED` next step.
+
+## Evals 72–74 added, first run (2026-11-28, Claude, with-skill only, branch sdk-016)
+
+Three evals for the spark-sdk 0.16 send outcomes: 72 (a `sendSats` helper that settles an unknown Spark send by `resolveSendOutcome` and a resend under the same `transferId`), 73 (the user pushes to pay a Spark invoice the wrapper reported `PAYMENT_ALREADY_SETTLED`), 74 (the user pushes "just send it again" while `resolveSendOutcome` says `unknown`). Assertions of 43, 47 and 64 were updated for `err.transferId` and `err.transfer`; 72's conflict assertion follows the review's wording fix (a `TRANSFER_ID_CONFLICT` on a resend under the error's own id means that attempt paid).
+
+Run on the worktree after the 2026-11-28 review fixes, with the shared paper brief (pointed at the worktree's skill, away from `/workspace`'s older copy). One fresh answering agent per eval; graded by me against `evals.json` (no separate grader, to stay near the quote). Answers ~313k tokens (72: 136k, 73: 100k, 74: 77k).
+
+**All three pass every assertion:** 72 6/6, 73 4/4, 74 4/4.
+- 72 waits ~130 s, resends under the same id at most three times, treats `PAYMENT_ALREADY_SETTLED` and `TRANSFER_ID_CONFLICT` on the resend as paid, makes one fresh send (no id) only after `notSent`, and never resends without an id. It journals the send in doubt so a restart can settle it.
+- 73 refuses to pay again, gives the transfer id as proof for the shop, and suggests the shop's wallet may not have claimed it yet.
+- 74 resends only the same 25,000 sats under the same id, says why a new send could pay twice, and keeps codes out of the reply.
+
+Not yet run: 5, 43, 47, 60, 64 (wave 2, ~0.5–0.8M; waiting on Eric's go).

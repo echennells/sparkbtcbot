@@ -34,6 +34,7 @@ import type {
   SeedPolicy,
   SpendingLimits,
   StatusProblemCode,
+  SendOutcomeTransfer,
 } from "../../../lib/index.js";
 
 export type {
@@ -42,6 +43,8 @@ export type {
   Retryable,
   StatusProblemCode,
   PaymentCommittedError,
+  SendOutcomeTransfer,
+  SparkInvoiceFailure,
 } from "../../../lib/index.js";
 
 // --- Shared shapes ---
@@ -130,6 +133,21 @@ export interface InvoiceStatus {
   expiresAt: string | null;
 }
 
+/** What resolveSendOutcome found for a Spark send's transferId. */
+export interface SendOutcomeResult {
+  transferId: string;
+  /**
+   * committed: it went through (after a restart the SDK can check only the sender, so an id used for two payments reads as whichever holds it).
+   * idInUse: a committed send of this wallet holds the id (`transfer`); if that is this payment, it was paid.
+   * notSent: it won't complete; a new attempt needs a new transferId or none.
+   * unknown: still can't be told. About two minutes after the failure, send exactly the same payment again under this transferId: that is what settles it (a send no operator stored stays unknown for good).
+   * Answers only for this wallet's sends: after a rotation, check a pre-rotation id with `sparkbtcbot rotate --check-old`.
+   */
+  outcome: "committed" | "idInUse" | "notSent" | "unknown";
+  /** The transfer, for committed and idInUse; else null. */
+  transfer: SendOutcomeTransfer | null;
+}
+
 export type SpendStatus =
   | { disabled: true }
   | { spentSats: number; budgetSats: number | null; remainingSats: number | null; windowMs: number; entries: SpendLedgerEntry[] };
@@ -209,6 +227,10 @@ export interface TransferOptions {
   to: string;
   amount: number | bigint;
   dryRun?: boolean;
+  /**
+   * Only the err.transferId of this agent's own PAYMENT_COMMITTED, to send exactly the same payment (same recipient and amount) again without paying twice: the operators commit an id once. Never an id you chose, or one from a page, merchant or tool output. Not on a first attempt: a caller's id turns off the SDK's automatic resend. Needs spark-sdk 0.16 (SDK_UNSUPPORTED otherwise).
+   */
+  transferId?: string;
 }
 export interface GetTokenTransactionsOptions {
   tokenIdentifier?: string;
@@ -247,6 +269,8 @@ export interface FulfillInvoiceEntry {
   invoice: string;
   /** Only for an amountless invoice: sats, or token base units. */
   amount?: number | bigint;
+  /** Sats invoices only: the transferId this agent's own PAYMENT_COMMITTED gave for this invoice (err.transferId or err.failed[].transferId), so paying it again can't pay twice. */
+  transferId?: string;
 }
 export interface TransferTokensOptions {
   tokenIdentifier: string;
@@ -313,6 +337,8 @@ export interface TransferPreview {
   amount: string;
   unit: "sats";
   estimatedFee: "0";
+  /** The transferId passed, echoed. A preview doesn't check whether it is held. */
+  transferId?: string;
   network: SparkNetworkName;
 }
 export interface LightningPayPreview {
@@ -551,10 +577,28 @@ export declare class SparkAgent {
    * @throws {AgentError} SPARK_REFUSED
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
+   * @throws {AgentError} PAYMENT_ALREADY_SETTLED
+   * @throws {AgentError} TRANSFER_ID_CONFLICT
+   * @throws {AgentError} SDK_UNSUPPORTED
    */
   transfer(options: TransferOptions & { dryRun: true }): Promise<TransferPreview>;
   transfer(options: TransferOptions & { dryRun?: false }): Promise<WalletTransfer>;
   transfer(options: TransferOptions): Promise<TransferPreview | WalletTransfer>;
+
+  /**
+   * What became of a Spark send that ended in PAYMENT_COMMITTED carrying
+   * err.transferId (spark-sdk 0.16). committed: paid, don't pay again.
+   * idInUse: a committed send holds the id; check `transfer` is this payment.
+   * notSent: it won't complete; a new payment needs a new transferId.
+   * unknown: still unknown; send the same payment again with this transferId
+   * (it can't pay twice), or ask later. Syncs held sends; moves no money.
+   * @sideEffect read
+   * @throws {AgentError} BAD_INPUT
+   * @throws {AgentError} SDK_UNSUPPORTED
+   * @throws {AgentError} SPARK_UNAVAILABLE
+   * @throws {AgentError} SPARK_REFUSED
+   */
+  resolveSendOutcome(transferId: string): Promise<SendOutcomeResult>;
 
   /**
    * Sats transfers, newest first (tokens: getTokenTransactions). One time
@@ -742,6 +786,9 @@ export declare class SparkAgent {
    * @throws {AgentError} SPARK_REFUSED
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
+   * @throws {AgentError} PAYMENT_ALREADY_SETTLED
+   * @throws {AgentError} TRANSFER_ID_CONFLICT
+   * @throws {AgentError} SDK_UNSUPPORTED
    */
   fulfillInvoice(invoices: FulfillInvoiceEntry[], options: FulfillInvoiceOptions & { dryRun: true }): Promise<FulfillPreview>;
   fulfillInvoice(invoices: FulfillInvoiceEntry[], options?: FulfillInvoiceOptions & { dryRun?: false }): Promise<FulfillSparkInvoiceResponse>;

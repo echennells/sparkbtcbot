@@ -682,9 +682,15 @@ export interface AgentError<C extends AgentErrorCode = AgentErrorCode> extends E
   sendId?: string;
   /** The invoice's payment hash (hex). */
   invoiceHash?: string;
-  /** PAYMENT_ALREADY_SETTLED: the payment's transfer id (the recorded dedup id); find it in agent.getTransfers() by `id`. */
+  /**
+   * PAYMENT_ALREADY_SETTLED: the transfer id of the payment that paid it; find it in agent.getTransfers() by `id`.
+   * PAYMENT_COMMITTED from a Spark send: the send in doubt, for agent.resolveSendOutcome(transferId).
+   * TRANSFER_ID_CONFLICT: the id the caller passed.
+   */
   transferId?: string;
-  /** PAYMENT_COMMITTED: why (PaymentCommittedError lists the values). */
+  /** PAYMENT_ALREADY_SETTLED and TRANSFER_ID_CONFLICT from a Spark send: the committed transfer of this wallet that holds the id or paid the invoice. */
+  transfer?: SendOutcomeTransfer | null;
+  /** PAYMENT_COMMITTED: why (PaymentCommittedError lists the values). INVOICE_INVALID from payLightningInvoice: EMBEDDED_SPARK_INVOICE_PAID when another wallet already paid the Spark invoice inside it. */
   reason?: string;
   /** LIGHTNING_PAYMENT_FAILED: the send's final status. SERVICE_RESPONSE_INVALID, and PAYMENT_COMMITTED with reason L402_PASS_REFUSED: the HTTP status. */
   status?: string | number;
@@ -698,8 +704,41 @@ export interface AgentError<C extends AgentErrorCode = AgentErrorCode> extends E
   check?: SpendBudgetCheck;
   /** LEAF_VAULT_ANCHORLESS: the leaves the exit tool can't fee-bump. */
   anchorless?: string[];
-  /** PRICE_UNAVAILABLE: the sources that failed. PAYMENT_COMMITTED from fulfillInvoice: the invoices whose outcome is unknown. */
-  failed?: Array<{ name: string; error: string }> | Array<{ invoice: string | undefined; reason: string }>;
+  /** PRICE_UNAVAILABLE: the sources that failed. fulfillInvoice errors: each failed invoice and what became of it. */
+  failed?: Array<{ name: string; error: string }> | SparkInvoiceFailure[];
+}
+
+/** A committed transfer, as SparkAgent reports it. */
+export interface SendOutcomeTransfer {
+  id: string | null;
+  status: string | null;
+  amountSats: number;
+  /** The receiver's identity public key (hex), when the transfer has one receiver. */
+  to: string | null;
+}
+
+/** One failed invoice of an agent.fulfillInvoice call (spark-sdk 0.16 says per invoice what became of its send). */
+export interface SparkInvoiceFailure {
+  invoice: string | undefined;
+  /** The operator's refusal first, then the SDK's message. */
+  reason: string;
+  /**
+   * "unknown": may still complete (transferId, for agent.resolveSendOutcome);
+   * "held": a resend refused while the SDK still holds the earlier send under transferId (nothing sent by this call);
+   * "idInUse": a committed send of this wallet holds transferId for another payment (`transfer`);
+   * "alreadyPaid": the invoice is paid (`paidBy`, `paidByTransferId`);
+   * "notSent": the SDK found the send rolled back;
+   * null: no verdict (a token transaction).
+   */
+  outcome?: "unknown" | "held" | "idInUse" | "alreadyPaid" | "notSent" | null;
+  transferId?: string;
+  transfer?: SendOutcomeTransfer | null;
+  /** alreadyPaid: this wallet's transfer that paid it; null when another wallet paid it; undefined when who paid it couldn't be read. */
+  paidBy?: SendOutcomeTransfer | null;
+  /** alreadyPaid: true when this call's own send is the one that paid it. */
+  paidByThisCall?: boolean;
+  /** alreadyPaid by another wallet: the operators' id for the transfer that paid it. */
+  paidByTransferId?: string;
 }
 
 /** A registry entry: the code's default `retryable` and `nextStep`. */
@@ -793,14 +832,21 @@ export class PaymentCommittedError extends Error implements AgentError<"PAYMENT_
    * fulfillInvoice: the invoices of the batch that did go through.
    */
   paid?: true | Array<{ invoice: string; id: string | undefined }>;
-  /** fulfillInvoice: the invoices whose outcome is unknown, and why. */
-  failed?: Array<{ invoice: string | undefined; reason: string }>;
+  /** fulfillInvoice: each failed invoice and what became of it. */
+  failed?: SparkInvoiceFailure[];
   /**
    * fetchL402: why this agent stopped buying the URL (forgetL402 lifts it).
    * payLightningInvoice: INVOICE_EXPIRED_AFTER_ATTEMPT when it refused an expired invoice
    * that an earlier attempt, on record in the dedup store, may already have paid;
    * EARLIER_ATTEMPT_OPEN when the operators refused this attempt because an earlier
    * payment of the same invoice is still open (nothing new was sent).
+   * Spark sends (transfer, fulfillInvoice, payLightningInvoice's Spark route):
+   * EARLIER_SEND_HELD when spark-sdk refused a resend while it still holds the earlier
+   * send under transferId (nothing sent by this call; wait about two minutes);
+   * EARLIER_SEND_UNRESOLVED when a retry under an earlier send's transferId failed before
+   * sending, so this call sent nothing but that earlier send may have paid;
+   * EMBEDDED_SPARK_INVOICE_PAID when the Spark invoice inside a Lightning invoice is
+   * already paid and which transfer paid it couldn't be read.
    */
   reason?:
     | "L402_PASS_REFUSED"
@@ -809,7 +855,10 @@ export class PaymentCommittedError extends Error implements AgentError<"PAYMENT_
     | "L402_NO_PROOF"
     | "L402_BOUGHT_ELSEWHERE"
     | "INVOICE_EXPIRED_AFTER_ATTEMPT"
-    | "EARLIER_ATTEMPT_OPEN";
+    | "EARLIER_ATTEMPT_OPEN"
+    | "EARLIER_SEND_HELD"
+    | "EARLIER_SEND_UNRESOLVED"
+    | "EMBEDDED_SPARK_INVOICE_PAID";
   /** fetchL402 with reason L402_PASS_REFUSED: the HTTP status that refused the pass. */
   status?: number;
   /** fetchL402, a stopped purchase: the price it paid, in sats. */

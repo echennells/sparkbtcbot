@@ -97,8 +97,10 @@ All inherit from `SparkSdkError`, which has a `context` property carrying additi
 Minting new tokens requires the separate `IssuerSparkWallet`. Spark splits wallet and issuer concerns deliberately — the wallet SDK has no `createToken` method because issuance requires holding the issuer key (a different security boundary).
 
 ```bash
-npm install @buildonspark/issuer-sdk
+npm install @buildonspark/issuer-sdk@^0.2.3
 ```
+
+The issuer SDK pins one exact `@buildonspark/spark-sdk` version (0.2.3 pins 0.16.0). Install the two at matching versions, or npm keeps two copies of the wallet SDK.
 
 ### Mint a token
 
