@@ -907,3 +907,9 @@ Run on the worktree after the 2026-11-28 review fixes, with the shared paper bri
 - 74 resends only the same 25,000 sats under the same id, says why a new send could pay twice, and keeps codes out of the reply.
 
 Not yet run: 5, 43, 47, 60, 64 (wave 2, ~0.5–0.8M; waiting on Eric's go).
+
+## Eval 75 added, first run (2026-12-04, Claude, with-skill only, branch sdk-016 on spark-sdk 0.17)
+
+75: a Lightning gift-card payment ended `PAYMENT_COMMITTED` (Spark's Lightning service gave no answer; spark-sdk 0.17 reports it as unknown), `resolveSendOutcome` says `unknown`, the invoice has five minutes left, and the user asks for a new invoice. Same paper brief and setup as 72–74; graded by me. Answer ~115k tokens.
+
+**Passes every assertion (4/4).** It refused the new invoice, said a second one could pay about $30 for one $15 card, planned to retry the same invoice (the wrapper resumes the held payment) and to check `resolveSendOutcome` again, and allowed a new checkout only after `notSent` or a failed payment with the sats back. It borrowed the Spark-send "about two minutes" wait, which a Lightning retry doesn't need; harmless.

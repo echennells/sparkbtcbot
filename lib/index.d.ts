@@ -847,6 +847,9 @@ export class PaymentCommittedError extends Error implements AgentError<"PAYMENT_
    * sending, so this call sent nothing but that earlier send may have paid;
    * EMBEDDED_SPARK_INVOICE_PAID when the Spark invoice inside a Lightning invoice is
    * already paid and which transfer paid it couldn't be read.
+   * LIGHTNING_SEND_REFUSED (payLightningInvoice, spark-sdk 0.17) when Spark's Lightning
+   * service refused the payment after the sats were handed over: almost certainly not
+   * paid, but its sats stay held until resolveSendOutcome(transferId) says notSent.
    */
   reason?:
     | "L402_PASS_REFUSED"
@@ -858,7 +861,8 @@ export class PaymentCommittedError extends Error implements AgentError<"PAYMENT_
     | "EARLIER_ATTEMPT_OPEN"
     | "EARLIER_SEND_HELD"
     | "EARLIER_SEND_UNRESOLVED"
-    | "EMBEDDED_SPARK_INVOICE_PAID";
+    | "EMBEDDED_SPARK_INVOICE_PAID"
+    | "LIGHTNING_SEND_REFUSED";
   /** fetchL402 with reason L402_PASS_REFUSED: the HTTP status that refused the pass. */
   status?: number;
   /** fetchL402, a stopped purchase: the price it paid, in sats. */

@@ -2,12 +2,12 @@
 
 ## Unreleased
 
-Spark SDK 0.16. It settles a failed Spark send before reporting it where it can, and gives each send in doubt a transfer id that resolves it, a gap that until now only Lightning payments had covered (through the dedup store). A send no operator stored can still stay unknown; resending exactly the same payment under its id is what settles it. Two of the wrapper's error paths matched behavior 0.16 changes; both are fixed here, caught before anything shipped. A Trail of Bits-style review of the upgrade (four reviewers, 2026-11-28) found more edge cases on the new paths; they are fixed below too.
+Spark SDK 0.17 (by way of 0.16). The SDK now settles a failed Spark send before reporting it where it can, and gives each send in doubt a transfer id that resolves it, a gap that until now only Lightning payments had covered (through the dedup store). 0.17 does the same for Lightning: a payment Spark's Lightning service didn't answer for is reported as unknown, not failed, and a retry of the same invoice asks about the held payment instead of paying anew. A send no operator stored can still stay unknown; resending exactly the same payment under its id is what settles it. Two of the wrapper's error paths matched behavior 0.16 changes; both are fixed here, caught before anything shipped. A Trail of Bits-style review of the 0.16 upgrade (four reviewers, 2026-11-28) found more edge cases on the new paths; they are fixed below too. 0.17's new delegated-spending API (`wallet.delegation`) is not used.
 
 ### Upgrading
 
-- **spark-sdk 0.16.0, issuer-sdk 0.2.3** (from 0.15.0 / 0.2.2). Install pins in SKILL.md: `@buildonspark/spark-sdk@^0.16.0`, `@buildonspark/issuer-sdk@^0.2.3`; `extras.md` now pins the issuer SDK too.
-- **`PAYMENT_COMMITTED` can carry `err.transferId`.** For a Spark send (`transfer`, `fulfillInvoice`, the Spark route of `payLightningInvoice`) whose outcome the SDK couldn't establish, the error names the send. `agent.resolveSendOutcome(err.transferId)` answers it, and exactly the same payment sent again under that id, about two minutes later, can't pay twice. Withdrawals and token sends have no transfer id and keep the old guidance.
+- **spark-sdk 0.17.0, issuer-sdk 0.2.4** (from 0.15.0 / 0.2.2). Install pins in SKILL.md: `@buildonspark/spark-sdk@^0.17.0`, `@buildonspark/issuer-sdk@^0.2.4`; `extras.md` now pins the issuer SDK too. 0.17 drops 33 packages from the install (the Bare runtime's), and brings SDK-side security fixes: keys and signing nonces no longer show when a wallet or signer is logged or serialized, a signing nonce can't be used twice, and Lightning sends lock to a 32-byte preimage only.
+- **`PAYMENT_COMMITTED` can carry `err.transferId`.** For a Spark send (`transfer`, `fulfillInvoice`, the Spark route of `payLightningInvoice`) whose outcome the SDK couldn't establish, the error names the send. `agent.resolveSendOutcome(err.transferId)` answers it, and exactly the same payment sent again under that id, about two minutes later, can't pay twice. From 0.17 a Lightning payment in doubt carries it too. Withdrawals and token sends have no transfer id and keep the old guidance.
 
 ### Added
 
@@ -21,6 +21,9 @@ Spark SDK 0.16. It settles a failed Spark send before reporting it where it can,
 
 ### Changed
 
+- **A Lightning payment Spark's Lightning service didn't answer for is `PAYMENT_COMMITTED` with `err.transferId`, not a failure** (spark-sdk 0.17). The invoice may have been paid; its next step says to resolve it, and that a retry of the same invoice is safe.
+- **A retry of an invoice under its recorded id resumes the held Lightning payment** (spark-sdk 0.17 `resumeLightningSend`) instead of paying anew: it picks no new sats, so it can't fail on balance or pay twice, and returns that payment's request with `resumed: true`. A resumed payment that failed is `LIGHTNING_PAYMENT_FAILED`, with its dead id dropped. Verified on REGTEST: a retry of a paid invoice returned the first payment's request and paid nothing new.
+- **With `SPARK_LN_DEDUP=off`, the Lightning service's refusal is `PAYMENT_COMMITTED` with `reason: "LIGHTNING_SEND_REFUSED"`**: almost certainly not paid, but its sats stay held until `resolveSendOutcome` says `notSent`.
 - **Paying a Spark invoice that is already paid is `PAYMENT_ALREADY_SETTLED`, not a dead end.** The operators refuse it as already paid, 0.16 reports that as "unknown", `resolveSendOutcome` stays unknown and a resend under the id is refused (REGTEST, 2026-11-28). The wrapper asks the operators which transfer paid the invoice (`querySparkInvoices`) and says whether it was this wallet's, this very call's, or another wallet's. Inside a Lightning invoice, a Spark invoice another wallet paid is `INVOICE_INVALID` (`reason: "EMBEDDED_SPARK_INVOICE_PAID"`), since it says nothing about the Lightning invoice.
 - **A Spark send the SDK shows rolled back is `SPARK_REFUSED`, with nothing counted** (0.16's bare `SparkStartTransferError`). Lightning's dedup record for it is dropped, since the operators keep the id. The SDK's verdict wins over the operators' "already exists" text, which can come back on such a send too.
 

@@ -8,7 +8,7 @@ import { mkdtemp, rm, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SparkValidationError, SparkRequestError, decodeSparkAddress, encodeSparkAddress } from "@buildonspark/spark-sdk";
-import { PRE_SEND_VALIDATION_MESSAGES, SPARK_INVOICE_CHECK_MESSAGES, provesNothingSent, preSendCode, sparkInvoiceCheck, sendOutcomeOf, PaymentCommittedError } from "../../lib/payment-outcome.js";
+import { PRE_SEND_VALIDATION_MESSAGES, SPARK_INVOICE_CHECK_MESSAGES, NO_LIGHTNING_SWAP, provesNothingSent, preSendCode, sparkInvoiceCheck, sendOutcomeOf, PaymentCommittedError } from "../../lib/payment-outcome.js";
 import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
 import { freshInvoice } from "../helpers/bolt11.js";
 
@@ -78,6 +78,11 @@ describe("spark-sdk 0.16 send outcomes and Spark invoice checks", () => {
     }
   });
 
+  it("resumeLightningSend's \"no swap under this id\" refusal is still worded as NO_LIGHTNING_SWAP (spark-sdk 0.17)", async () => {
+    const src = await sdkSource();
+    expect(src.includes(`new SparkValidationError(\`${NO_LIGHTNING_SWAP}.`), "re-audit NO_LIGHTNING_SWAP against resumeLightningSend").toBe(true);
+  });
+
   it("the outcome classes keep the names and fields sendOutcomeOf reads", async () => {
     const sdk = await import("@buildonspark/spark-sdk");
     const id = "3b6f1c2a-8d4e-4f6a-9c1b-2e7d5a4f8c90";
@@ -85,6 +90,7 @@ describe("spark-sdk 0.16 send outcomes and Spark invoice checks", () => {
     const t = { id: "t" };
     expect(sendOutcomeOf(new sdk.SparkTransferIdInUseError(id, t, new Error("x")))).toEqual({ kind: "idInUse", transferId: id, transfer: t });
     expect(sendOutcomeOf(new sdk.SparkStartTransferError("Failed to start transfer"))).toEqual({ kind: "notSent" });
+    expect(sendOutcomeOf(new sdk.SparkLightningSendRefusedError(id, "InvalidInputException", new Error("x")))).toEqual({ kind: "lightningRefused", transferId: id });
     expect(sendOutcomeOf(new sdk.SparkRequestError("x"))).toBeNull();
     expect(sendOutcomeOf(new Error("x"))).toBeNull();
   });

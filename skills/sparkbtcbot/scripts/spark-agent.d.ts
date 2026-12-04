@@ -360,6 +360,8 @@ export interface LightningPayPreview {
 export type LightningPayResult = (LightningSendRequest | WalletTransfer) & {
   /** With the dedup store on: true means the original payment's result, replayed; nothing new left. */
   dedupReused?: boolean;
+  /** spark-sdk 0.17: a retry that asked Spark about the earlier, held Lightning payment of this invoice (resumeLightningSend) instead of paying anew. The request is that payment's; read its status. */
+  resumed?: boolean;
   feeSats: number;
   /** Set when feeSats is the fee cap standing in for a fee nobody has reported. */
   feeNote?: string;
@@ -687,6 +689,7 @@ export declare class SparkAgent {
    * @throws {AgentError} CONCURRENT_PAYMENT_ATTEMPT
    * @throws {AgentError} DEDUP_ENTRY_UNREADABLE
    * @throws {AgentError} PAYMENT_ALREADY_SETTLED
+   * @throws {AgentError} LIGHTNING_PAYMENT_FAILED
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
    */

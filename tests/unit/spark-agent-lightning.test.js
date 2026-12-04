@@ -780,8 +780,14 @@ describe("a spliced Spark fallback, through the real SDK", () => {
   const MERCHANT_HASH = invoicePaymentHash(INVOICE_2000_SATS);
   const TAMPERED = spliceSparkHint(INVOICE_2000_SATS, ATTACKER);
 
+  // Each case a first attempt: its own dedup store, or the second would be a
+  // retry of the first, which spark-sdk 0.17 resumes instead of paying.
+  let savedDedup;
+  beforeEach(() => { savedDedup = process.env.SPARK_LN_DEDUP_PATH; });
+  afterEach(() => { if (savedDedup === undefined) delete process.env.SPARK_LN_DEDUP_PATH; else process.env.SPARK_LN_DEDUP_PATH = savedDedup; });
   const mkSdkAgent = () => {
     process.env.SPARK_LEAF_VAULT = "off";
+    process.env.SPARK_LN_DEDUP_PATH = mkdtempSync(join(tmpdir(), "agent-splice-dedup-"));
     const rails = [];
     const wallet = Object.create(SparkWallet.prototype);
     Object.assign(wallet, {

@@ -88,8 +88,8 @@
     "rotate": "node skills/sparkbtcbot/scripts/rotate.js"
   },
   "dependencies": {
-    "@buildonspark/issuer-sdk": "0.2.3",
-    "@buildonspark/spark-sdk": "0.16.0",
+    "@buildonspark/issuer-sdk": "0.2.4",
+    "@buildonspark/spark-sdk": "0.17.0",
     "@noble/curves": "1.9.7",
     "@scure/bip39": "1.6.0",
     "dotenv": "17.4.2",

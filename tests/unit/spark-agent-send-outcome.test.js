@@ -16,6 +16,7 @@ import {
   SparkStartTransferError,
   SparkValidationError,
   SparkRequestError,
+  SparkLightningSendRefusedError,
   encodeSparkAddress,
 } from "@buildonspark/spark-sdk";
 import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
@@ -365,6 +366,121 @@ describe("payLightningInvoice: the Spark fallback under spark-sdk 0.16", () => {
     expect(await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }))).toMatchObject({ code: "PAYMENT_COMMITTED" });
     await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
     expect(ids[1]).toBe(ids[0]);
+  });
+});
+
+describe("spark-sdk 0.17: a Lightning payment whose outcome is unknown, and the retry that resumes it", () => {
+  const noSwap = () => new SparkValidationError("No Lightning swap from this wallet under the transfer id. The SSP was not asked: the send this was meant for is as unresolved as before, and its swap stays held", { field: "transferId" });
+  const request = (status, id = "ln-held") => ({ id, status, encodedInvoice: "lnbc", paymentPreimage: status === "TRANSFER_COMPLETED" ? "00".repeat(32) : undefined });
+  // First attempt: the operators took the swap, the SSP never answered.
+  const unanswered = () => vi.fn(async (p) => { throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("SSP gave no answer")); });
+
+  it("unknown over Lightning: PAYMENT_COMMITTED on the dedup id, saying it can still be in flight and how to retry", async () => {
+    const wallet = mkWallet({ payLightningInvoice: unanswered(), resumeLightningSend: vi.fn() });
+    const agent = new SparkAgent(wallet, NET);
+    const err = await caught(async () => agent.payLightningInvoice(await invoice2000(), { maxAmountSats: 3000 }));
+    expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", retryable: "check-first" });
+    expect(err.transferId).toBe(String(wallet.payLightningInvoice.mock.calls[0][0].transferId));
+    expect(err.nextStep).toMatch(/can still be in flight: retry this same invoice with payLightningInvoice/);
+    expect(err.nextStep).toMatch(/Never pay a new invoice for this purchase, or under a new transferId/);
+    expect(wallet.resumeLightningSend).not.toHaveBeenCalled(); // a first attempt pays; it doesn't resume
+    expect(await spent(agent)).toBeGreaterThan(0);
+  });
+
+  it("the retry resumes the held payment instead of paying anew: same id, this call's cap, nothing new counted", async () => {
+    const wallet = mkWallet({ payLightningInvoice: unanswered(), resumeLightningSend: vi.fn(async () => request("LIGHTNING_PAYMENT_INITIATED")) });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    const first = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    const afterFirst = await spent(agent);
+    const r = await agent.payLightningInvoice(inv, { maxAmountSats: 3000 });
+    expect(wallet.resumeLightningSend).toHaveBeenCalledWith({ invoice: inv, transferId: first.transferId, maxFeeSats: 25 });
+    expect(wallet.payLightningInvoice).toHaveBeenCalledTimes(1);
+    expect(r).toMatchObject({ id: "ln-held", resumed: true, dedupReused: true });
+    expect(await spent(agent)).toBe(afterFirst);
+  });
+
+  it("no Lightning swap under the id (the earlier attempt went over Spark, or never swapped): pays as before", async () => {
+    let n = 0;
+    const wallet = mkWallet({
+      payLightningInvoice: vi.fn(async (p) => { if (++n === 1) throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("x")); return { id: "ln2", paymentPreimage: "00".repeat(32) }; }),
+      resumeLightningSend: vi.fn(async () => { throw noSwap(); }),
+    });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    const first = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    const r = await agent.payLightningInvoice(inv, { maxAmountSats: 3000 });
+    expect(wallet.resumeLightningSend).toHaveBeenCalledTimes(1);
+    expect(String(wallet.payLightningInvoice.mock.calls[1][0].transferId)).toBe(first.transferId);
+    expect(r.resumed).toBeUndefined();
+  });
+
+  it("the resume still gets no answer: PAYMENT_COMMITTED, no new payment, this call not counted", async () => {
+    const wallet = mkWallet({ payLightningInvoice: unanswered(), resumeLightningSend: vi.fn(async (p) => { throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("still nothing")); }) });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    const first = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    const afterFirst = await spent(agent);
+    const err = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", transferId: first.transferId });
+    expect(err.message).toMatch(/Nothing new was sent by this call/);
+    expect(wallet.payLightningInvoice).toHaveBeenCalledTimes(1);
+    expect(await spent(agent)).toBe(afterFirst);
+  });
+
+  it("a held swap the resume can't take (its fee is above this call's cap): PAYMENT_COMMITTED, the fee named, no new payment", async () => {
+    const tooDear = new SparkValidationError("maxFeeSats does not cover what the swap holds above the amount. The SSP was not asked", { field: "maxFeeSats", value: 25, expected: "40 sats" });
+    const wallet = mkWallet({ payLightningInvoice: unanswered(), resumeLightningSend: vi.fn(async () => { throw tooDear; }) });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    const err = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", reason: "EARLIER_SEND_UNRESOLVED" });
+    expect(err.message).toMatch(/holds 40 sats in fees/);
+    expect(err.nextStep).toMatch(/maxFeeSats of at least 40 sats.*ask them first/);
+    expect(wallet.payLightningInvoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("the resumed payment failed: LIGHTNING_PAYMENT_FAILED, and its dead id goes so a later payment can mint a new one", async () => {
+    for (const [status, returned] of [["LIGHTNING_PAYMENT_FAILED", false], ["USER_SWAP_RETURNED", true]]) {
+      process.env.SPARK_LN_DEDUP_PATH = await mkdtemp(join(dir, "ln-dedup-"));
+      let n = 0;
+      const wallet = mkWallet({
+        payLightningInvoice: vi.fn(async (p) => { if (++n === 1) throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("x")); return { id: "ln3", paymentPreimage: "00".repeat(32) }; }),
+        resumeLightningSend: vi.fn(async () => request(status)),
+      });
+      const agent = new SparkAgent(wallet, NET);
+      const inv = await invoice2000();
+      const first = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+      const err = await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+      expect(err).toMatchObject({ code: "LIGHTNING_PAYMENT_FAILED", status, fundsReturned: returned, retryable: returned ? "yes" : "check-first" });
+      await agent.payLightningInvoice(inv, { maxAmountSats: 3000 });
+      expect(String(wallet.payLightningInvoice.mock.calls[1][0].transferId)).not.toBe(first.transferId);
+    }
+  });
+
+  it("an SDK without resumeLightningSend retries as before", async () => {
+    let n = 0;
+    const wallet = mkWallet({ payLightningInvoice: vi.fn(async (p) => { if (++n === 1) throw new SparkSendOutcomeUnknownError(String(p.transferId), new Error("x")); return { id: "ln4", paymentPreimage: "00".repeat(32) }; }) });
+    const agent = new SparkAgent(wallet, NET);
+    const inv = await invoice2000();
+    await caught(() => agent.payLightningInvoice(inv, { maxAmountSats: 3000 }));
+    await agent.payLightningInvoice(inv, { maxAmountSats: 3000 });
+    expect(wallet.payLightningInvoice).toHaveBeenCalledTimes(2);
+  });
+
+  it("the SSP's refusal under an id the SDK chose (dedup off): PAYMENT_COMMITTED (LIGHTNING_SEND_REFUSED), counted, resolve before paying", async () => {
+    process.env.SPARK_LN_DEDUP = "off";
+    try {
+      const wallet = mkWallet({ payLightningInvoice: vi.fn(async () => { throw new SparkLightningSendRefusedError(ID, "InvalidInputException", new Error("refused")); }) });
+      const agent = new SparkAgent(wallet, NET);
+      const err = await caught(async () => agent.payLightningInvoice(await invoice2000(), { maxAmountSats: 3000 }));
+      expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", reason: "LIGHTNING_SEND_REFUSED", transferId: ID, retryable: "check-first" });
+      expect(err.nextStep).toContain(`resolveSendOutcome("${ID}")`);
+      expect(await spent(agent)).toBeGreaterThan(0);
+    } finally {
+      delete process.env.SPARK_LN_DEDUP;
+    }
   });
 });
 

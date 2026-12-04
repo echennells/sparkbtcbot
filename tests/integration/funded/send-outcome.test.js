@@ -142,4 +142,22 @@ describeFunded("spark-sdk 0.16 send outcomes (REGTEST, funded)", () => {
     const rx = await readRx();
     expect(rx.available + rx.incoming).toBe(start + 130n); // paid exactly once
   }, 300_000);
+
+  it("spark-sdk 0.17: retrying a paid Lightning invoice resumes the held payment, and pays nothing new", async () => {
+    const start = (await readRx()).available;
+    const made = await receiver.createLightningInvoice({ amountSats: 300, memo: "resume", expirySeconds: 600 });
+    const bolt11 = made.invoice?.encodedInvoice ?? made.encodedInvoice;
+    const paid = await agent.payAndSettle(bolt11, { preferSpark: false, maxAmountSats: 300, maxFeeSats: 50 });
+    console.log("paid over Lightning:", JSON.stringify({ id: paid.id, settled: paid.settled, status: paid.lastStatus ?? paid.status, feeSats: paid.feeSats }));
+    expect(paid).toMatchObject({ settled: true });
+    expect(await settleRx(Number(start) + 300)).toEqual({ available: start + 300n, incoming: 0n });
+
+    const again = await agent.payLightningInvoice(bolt11, { preferSpark: false, maxAmountSats: 300, maxFeeSats: 50 });
+    console.log("the same invoice again:", JSON.stringify({ id: again.id, status: again.status, resumed: again.resumed, dedupReused: again.dedupReused }));
+    expect(again).toMatchObject({ resumed: true, dedupReused: true });
+    expect(again.id).toBe(paid.id); // the SSP's request for the first payment
+    await new Promise((r) => setTimeout(r, 8_000));
+    const rx = await readRx();
+    expect(rx.available + rx.incoming).toBe(start + 300n); // paid exactly once
+  }, 300_000);
 });
