@@ -25,6 +25,8 @@ These give a direct catalog/pricing route that avoids the stateful wizard. **But
 4. **Pay from Spark** (guard first), then **poll `GET https://api.cryptorefills.com/v5/orders/{order_id}`** until `payment_state: "PaymentReceived"` and `deliveries[].delivery_state: "Succeeded"` — there is no top-level `status` field.
 5. **The deliverable is in the response**: `deliveries[].deliverable` carries `pin_code`, `pin_serial`, plus optional `security_code` / `barcode_image_url` / `redeem_instructions` per brand. Bearer secret — their own skill calls codes "cash-like"; policy §4 applies.
 
+**"Unavailable" from validation is inconclusive, not a no.** In a field run (2026-12), `validateOrder` said a gift card was unavailable, and checkout then accepted the same order. So don't tell the user a product can't be bought on that answer alone: if they still want it, go to checkout and let it decide. The checkout's BOLT11 is the source of truth: run the policy §1 invoice-vs-quote guard on it as always, and before asking to pay, show the price and the Lightning fee (`estimatedFee` from a `payLightningInvoice` dry run) as separate lines.
+
 ## Accounts are optional — offer one, once, guest-first
 
 The keyless wizard flow needs no account and must never wait on one. But mirror the Bitrefill behavior: surface the option once per conversation at a natural moment (e.g. after a successful purchase). Suggested phrasing, adapt freely:
@@ -46,4 +48,4 @@ The wizard demands a **delivery email** (`beneficiary_account` — where the car
 
 Rung 3 is DONE (the $1 Tango above — smallest SKU on the platform, and it exercised the full loop including secret retrieval). For future re-validation the same $1 product is the cheapest probe; wizard sessions are free to walk and abandon before the final `yes`.
 
-**Open:** the non-wizard checkout via the granular MCP tools (`createOrder`/`validateOrder`) is unverified end-to-end. Catalog + pricing (`listBrands`/`listProductsForCountry`/`getProductPrice`) were re-verified 2026-08-05, but a real $1 purchase through `createOrder`/`validateOrder` is still needed before that path is documented as blessed. Until then the wizard is the only verified checkout.
+**Open:** the non-wizard checkout via the granular MCP tools (`createOrder`/`validateOrder`) is unverified end-to-end. Catalog + pricing (`listBrands`/`listProductsForCountry`/`getProductPrice`) were re-verified 2026-08-05, but a real $1 purchase through `createOrder`/`validateOrder` is still needed before that path is documented as blessed. Until then the wizard is the only verified checkout. The 2026-12 field run above is the first evidence on `validateOrder`: its "unavailable" was wrong for an order checkout accepted. Whether that order was then paid and delivered wasn't reported.

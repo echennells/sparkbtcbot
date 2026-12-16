@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The recovery bundle records the spark-sdk version again.** Every bundle said `"sparkSdkVersion": "unknown"`: the SDK's package exports leave out its `package.json`, so the lookup always failed. The bundle now names the installed version (`"0.17.0"`). It is a label only. Blink's exit tool doesn't read it, and older bundles still recover the same way.
+
+- **Setup no longer times out behind a proxy set only as uppercase `HTTPS_PROXY`.** gRPC, which carries every call to the Spark operators, reads only lowercase proxy variables, and Node's `fetch` reads none unless Node started with `NODE_USE_ENV_PROXY=1`. In a sandbox that set only `HTTPS_PROXY`, setup timed out with a generic connection error while `curl` worked. Every wallet this package opens now copies `HTTPS_PROXY` (or `HTTP_PROXY`, and `NO_PROXY`) into the variables gRPC reads, and turns on fetch's proxy where Node can do that at runtime (Node 24 can), saying so in one stderr line; on an older Node that line gives the command to use instead. A lowercase variable already set is left alone, and `SPARK_PROXY_ENV=off` turns all of it off. `applyProxyEnv()` is exported for a wallet opened without `sparkWalletOptions()`.
+
+### Changed
+
+- **SKILL.md is 13% smaller, 38.0 KB to 33.1 KB, and keeps every instruction.** The seed-phrase handoff was told in four places and is now told once; mechanics and history the references already hold sit behind pointers; Security Best Practices joined Custody Model. Its description was 1,084 characters, over the 1,024 the skills spec allows; it's 981 now, and a test keeps it there.
+- **A Lightning invoice's QR is now part of handing it over.** When the chat shows images, an invoice isn't handed over until its QR is sent too, decoded back to check it matches where the agent can; if no QR can be made, the agent sends the string and says why. Before, the QR was an aside agents missed.
+- **Three plain phrases for where a payment stands:** not sent, sent but not confirmed yet, and sent and waiting for the recipient, each tied to the errors and transfer statuses that mean it, and to what to do next (SKILL.md).
+- **Merchant previews show the price and the Lightning fee as separate lines,** with their total (merchant-spending.md §3).
+- **"How do I get my money?" leads with the gift card,** then the exchange-app route for someone who already has one; first-spend.md had said to offer both without saying which first. **"Is my money safe?" gets about five sentences** for a ≈ $100 wallet, and the chat-only caveat only when the user has no terminal.
+- **A withdrawal over the 10% fee limit:** the agent still never offers to raise it. If the user, having seen the fee, asks in their own words to go ahead, the higher limit is for that one exit, with the fee cap set to the fee they saw.
+- **Cryptorefills: an "unavailable" from `validateOrder` is inconclusive.** In a field run it said a gift card was unavailable, and checkout then accepted the same order. The checkout's invoice decides, under the usual invoice-vs-quote guard.
+
+### Security
+
+- **The stub's publish job no longer installs `npm@latest`.** `publish-stub.yml` holds the token that can publish the `sparkbtcbot` name, and ran whatever npm release was newest, even one minutes old. It now pins npm 11.21.0, as `publish.yml` already did.
+- **CI's audit job installs nothing.** It ran `npm ci` without the hardening step, so dependency install scripts ran there. `npm audit` reads the lockfile and gives the same answer without `node_modules`. `ci.yml` is now read-only by default; until now its jobs got the repo's default token.
+- **Every action is pinned to a commit hash,** with its release in a comment, and Dependabot keeps the pins current after a 7-day cooldown. No checkout leaves the Git credential behind. The release workflow turns off setup-node's automatic npm cache, so a future setup-node version can't switch it on. zizmor finds nothing above "help" level in the workflows.
+
 ## 0.11.0 — 2026-12-04
 
 spark-sdk 0.17. The SDK now settles a failed send before it reports it, where it can, and gives each payment in doubt a transfer id that answers "did it go through?". Until now only Lightning payments had an answer, through the dedup store; Spark transfers and Spark invoices have one now too. A Lightning payment that Spark's Lightning service didn't answer for is reported as unknown, not failed, and a retry of the same invoice settles the earlier attempt instead of paying again. A send no operator stored can still stay unknown; resending exactly the same payment under its id is what settles it. Two reviews of the new paths (2026-11-28, 2026-12-04) shaped how they report; see Hardened before release. The unit suite is at 1,109 tests, and the funded REGTEST tier passes on 0.17, a real L1 withdrawal included. 0.17's new delegated-spending API (`wallet.delegation`) is not used.

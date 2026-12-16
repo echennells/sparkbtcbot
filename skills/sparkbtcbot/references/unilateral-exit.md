@@ -100,7 +100,7 @@ They spend the same outputs, so **only one can win**. This matters because the r
 
 **That is not a loss.** The direct refund pays the same seed-derived P2TR address, so the funds still land where only your seed can spend them — you sweep from there instead. But a recovery tool that doesn't recognize the race will resubmit a dead package indefinitely and report nothing useful.
 
-**Use a version of Blink's tool that detects this** (the direct-path pivot, contributed after a live mainnet run hit it). If yours loops on "package disappeared from the mempool (likely evicted)" while the node is actually answering `missingorspent`, it predates the fix — check the node output's spender before assuming anything is stuck.
+**Use a version of Blink's tool that detects this** (the direct-path pivot, contributed after a live mainnet run hit it). If yours loops on "package disappeared from the mempool (likely evicted)" while the node is actually answering `missingorspent`, it predates the fix — check the node output's spender before assuming anything is stuck. Some block explorers answer an outspend query with only "spent" and no spender id (Spark's REGTEST explorer, 2026-12; the detecting tool then keeps resubmitting too): look up the output's address and read its transaction history instead.
 
 ### A watchtower exit can also strand a leaf while the wallet still works (SDK ≥0.10)
 

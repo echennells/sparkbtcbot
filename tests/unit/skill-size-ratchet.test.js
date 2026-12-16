@@ -14,13 +14,24 @@ import { fileURLToPath } from "node:url";
 
 const SKILL = join(dirname(fileURLToPath(import.meta.url)), "../../skills/sparkbtcbot/SKILL.md");
 
-// Current size ~35.9KB (~9.0k tokens). Cap set with ~6% headroom for normal
-// editing churn — raising it is a deliberate act, not a drive-by.
+// ~33.1KB after the 2026-12-15 trim (from 38.0KB: the seed handoff told once,
+// mechanics behind reference pointers). The cap stays at 38KB for now; raising
+// it is a deliberate act, not a drive-by.
 const MAX_BYTES = 38_000;
 
 describe("SKILL.md size ratchet", () => {
   it(`always-loaded body stays under ${MAX_BYTES} bytes (one in, one out)`, async () => {
     const size = Buffer.byteLength(await readFile(SKILL, "utf8"));
     expect(size, `SKILL.md is ${size} bytes — over the ratchet. Move detail to references/ (leave a one-line pointer) or compress elsewhere; raise MAX_BYTES only deliberately, with justification.`).toBeLessThan(MAX_BYTES);
+  });
+
+  // The Agent Skills spec caps the frontmatter description at 1,024
+  // characters, and skill-creator's validator rejects a longer one. It had
+  // grown to 1,084 unnoticed (found 2026-12-15).
+  it("the frontmatter description is at most 1,024 characters", async () => {
+    const text = await readFile(SKILL, "utf8");
+    const description = text.match(/^description: (.*)$/m)?.[1] ?? "";
+    expect(description.length).toBeGreaterThan(0);
+    expect([...description].length, "SKILL.md description is over the spec's 1,024 characters").toBeLessThanOrEqual(1024);
   });
 });
