@@ -40,7 +40,7 @@ jobs:
       # package.json names a packageManager. v4 does not know the input and
       # only logs a warning; it is here so a version bump cannot turn the
       # cache on in a release.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -120,7 +120,7 @@ jobs:
 
       # No npm cache: the test job's cache is written after dependency code
       # has run, and this job installs nothing that would use it.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
