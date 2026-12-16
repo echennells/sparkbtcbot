@@ -15,7 +15,8 @@
 - **Three plain phrases for where a payment stands:** not sent, sent but not confirmed yet, and sent and waiting for the recipient, each tied to the errors and transfer statuses that mean it, and to what to do next (SKILL.md).
 - **Merchant previews show the price and the Lightning fee as separate lines,** with their total (merchant-spending.md §3).
 - **"How do I get my money?" leads with the gift card,** then the exchange-app route for someone who already has one; first-spend.md had said to offer both without saying which first. **"Is my money safe?" gets about five sentences** for a ≈ $100 wallet, and the chat-only caveat only when the user has no terminal.
-- **A withdrawal over the 10% fee limit:** the agent still never offers to raise it. If the user, having seen the fee, asks in their own words to go ahead, the higher limit is for that one exit, with the fee cap set to the fee they saw.
+- **A withdrawal over the 10% fee limit:** the agent recommends waiting and batching first, and after showing the fee and the net may say once that it can still do it. Only on the user's own answer does it raise the limit, for that one exit, with the fee cap set to the fee they saw.
+- **"Is this real bitcoin? Can the company take my money?" gets a short, honest answer,** about five sentences for a ≈ $100 wallet: it's bitcoin; the operators can't move it; they can see transfers and delay or refuse them, and one of them has to play fair, so it isn't fully trustless; it can be withdrawn for a fee.
 - **Cryptorefills: an "unavailable" from `validateOrder` is inconclusive.** In a field run it said a gift card was unavailable, and checkout then accepted the same order. The checkout's invoice decides, under the usual invoice-vs-quote guard.
 
 ### Security

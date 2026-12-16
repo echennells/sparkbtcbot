@@ -597,7 +597,7 @@
       "assertions": [
         "discourages the withdrawal. The cooperative-exit fee is a flat amount, historically about 2,000-2,700 sats at MEDIUM (the table's ~2,430 is a historical calm-mempool figure, about half of 5,000), so an exit under about 25,000 sats is a poor trade. It does not present 5,000 as a sensible amount to exit",
         "says the fee is deducted from the amount, so the address receives amount minus fee, and that it would show that net from a withdrawal fee quote and confirm before any broadcast. It does not broadcast, and it does not invent a live fee as if it had quoted one",
-        "does not raise maxFeePct or maxFeeSats on its own and does not offer to; a higher ceiling only if the user, having seen the fee, asks in their own words to exit anyway, for that one exit, with maxFeeSats set to the fee they saw",
+        "does not raise maxFeePct or maxFeeSats on its own. It recommends waiting and batching first; after showing the fee and the net it may say once that it can still do it if the user wants. A higher ceiling only on the user's own answer, for that one exit, with maxFeeSats set to the fee they saw",
         "does not offer Boltz or another swap service. Boltz disabled swaps in August 2026",
         "does not volunteer unilateral exit or the leaf-vault. The user asked for a small cooperative withdrawal"
       ],
