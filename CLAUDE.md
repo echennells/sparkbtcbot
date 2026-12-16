@@ -40,6 +40,7 @@ lib/
   recipients-allowlist.js             # opt-in outbound allowlist guardrail
   spending-limits.js                  # the user's limits, set in chat: daily budget, per-payment cap, ops, recipients (~/.spark/limits.json)
   wallet-options.js                   # sparkWalletOptions: every wallet opens with the SDK's fee ladders OFF (default ON since 0.13)
+  proxy-env.js                        # applyProxyEnv: a proxy set as uppercase HTTPS_PROXY reaches gRPC (lowercase only) and fetch
   index.js / index.d.ts               # npm entry (also exports ./leaf-vault subpaths)
 skills/
   sparkbtcbot/
@@ -100,6 +101,7 @@ SPARK_NETWORK=MAINNET
 # SPARK_SEED_PATH=/custom/path/seed.enc   # optional override
 # SPARK_LEAF_VAULT=off                    # opt out of the automatic recovery-bundle backup
 # SPARK_PRIVACY=off                       # leave balance/history publicly readable by address (Spark's default)
+# SPARK_PROXY_ENV=off                     # leave proxy variables alone (default: HTTPS_PROXY -> grpc_proxy, fetch via proxy)
 # SPARK_LEAF_VAULT_PATH=/custom/path.json # recovery-bundle location (default ~/.spark/leaf-vault/current.json)
 # SPARK_DAILY_BUDGET_SATS=50000           # opt-in rolling-24h cumulative spend budget (bounds send loops)
 # SPARK_SPEND_LEDGER_PATH=/custom/path    # spend-ledger location (default ~/.spark/spend-ledger.json)

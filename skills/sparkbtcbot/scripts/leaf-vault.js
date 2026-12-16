@@ -20,6 +20,7 @@
 // rebuild each exit chain; the ancestors are REQUIRED for any multi-level tree.
 import { buildUnilateralExitChain, Network, getTxFromRawTxBytes, isEphemeralAnchorOutput } from "@buildonspark/spark-sdk";
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { open, mkdir, unlink } from "node:fs/promises";
@@ -65,9 +66,25 @@ const safe = async (fn) => { try { return await fn(); } catch { return undefined
 const toHexMaybe = (v) => (typeof v === "string" ? v : v && v.length ? Buffer.from(v).toString("hex") : undefined);
 function toSafeSats(value) { try { const n = Number(BigInt(value ?? 0)); return Number.isSafeInteger(n) ? n : undefined; } catch { return undefined; } }
 let _sdkVersion;
+// The SDK's "exports" map leaves out ./package.json, so requiring it throws
+// ERR_PACKAGE_PATH_NOT_EXPORTED and every bundle said "unknown". Resolve the
+// SDK's entry file instead and walk up to the package.json that names it (dist/
+// may carry its own small package.json, hence the name check).
 function sdkVersion() {
   if (_sdkVersion !== undefined) return _sdkVersion;
-  try { _sdkVersion = createRequire(import.meta.url)("@buildonspark/spark-sdk/package.json").version ?? "unknown"; } catch { _sdkVersion = "unknown"; }
+  _sdkVersion = "unknown";
+  try {
+    let dir = dirname(createRequire(import.meta.url).resolve("@buildonspark/spark-sdk"));
+    for (let i = 0; i < 8; i++) {
+      try {
+        const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+        if (pkg?.name === "@buildonspark/spark-sdk") { if (isNonEmptyStr(pkg.version)) _sdkVersion = pkg.version; break; }
+      } catch { /* no package.json at this level */ }
+      const up = dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+  } catch { /* SDK not resolvable: stays "unknown" */ }
   return _sdkVersion;
 }
 // The wallet's OWNED sats from a getBalance() result. Owned FIRST: the SDK's

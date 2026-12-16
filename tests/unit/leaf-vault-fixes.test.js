@@ -183,6 +183,18 @@ describe("partial getLeaves shrink guard", () => {
     } finally { await rm(p, { force: true }); }
   });
 
+  it("records the installed spark-sdk version, not \"unknown\"", async () => {
+    // The SDK does not export ./package.json; the old lookup threw and every
+    // bundle said "unknown" (seen on a REGTEST backup, 12-05).
+    const installed = JSON.parse(await readFile(join(import.meta.dirname, "../../node_modules/@buildonspark/spark-sdk/package.json"), "utf8")).version;
+    expect(installed).toMatch(/^\d+\.\d+\.\d+/);
+    const p = uniq("lv-sdkver") + ".json";
+    try {
+      await snapshotLeafVault(mockWallet([leafObj("leaf1", 100000n)], 100000n), { path: p, networkLabel: "LOCAL" });
+      expect((await readVault(p)).sparkSdkVersion).toBe(installed);
+    } finally { await rm(p, { force: true }); }
+  });
+
   it("WRITES the smaller bundle when the dropped leaf was genuinely spent (balance fell)", async () => {
     const p = uniq("lv-shrink-spent") + ".json";
     try {

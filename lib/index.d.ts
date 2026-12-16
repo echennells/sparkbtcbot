@@ -548,6 +548,7 @@ export const FEE_LADDERS_OFF: Readonly<{
  * to the wallet object, so every program opening the seed must pass them.
  * Throws a TypeError on any other network value: the SDK would quietly open
  * REGTEST (undefined) or LOCAL (lowercase, an object) endpoints instead.
+ * Also runs applyProxyEnv() (once per process).
  */
 export type SparkNetworkName = "MAINNET" | "TESTNET" | "SIGNET" | "REGTEST" | "LOCAL";
 export function sparkWalletOptions<T extends Record<string, unknown> = {}>(
@@ -557,6 +558,27 @@ export function sparkWalletOptions<T extends Record<string, unknown> = {}>(
   network: SparkNetworkName;
   enableCpfpRefundLadder: false;
   enableDirectNodeFeeLadder: false;
+};
+
+/**
+ * Makes a proxy set in the environment reach gRPC and fetch, once per process.
+ * gRPC (the operators' connection) reads only lowercase grpc_proxy/https_proxy/
+ * http_proxy, and fetch ignores proxy variables unless Node started with
+ * NODE_USE_ENV_PROXY=1. Only when a proxy variable is already set: copies
+ * HTTPS_PROXY (or HTTP_PROXY) into grpc_proxy, and NO_PROXY into no_grpc_proxy,
+ * unless a lowercase one is set; turns on fetch's proxy with
+ * http.setGlobalProxyFromEnv() where this Node has it. Writes one line to
+ * stderr when it changes something. SPARK_PROXY_ENV=off: does nothing.
+ * sparkWalletOptions() already calls it; call it yourself only before
+ * opening a wallet some other way.
+ */
+export function applyProxyEnv(options?: {
+  env?: Record<string, string | undefined>;
+  log?: (line: string) => void;
+}): {
+  grpc: "set" | "already" | "none";
+  fetch: "enabled" | "env" | "unsupported" | "none";
+  note: string | null;
 };
 
 // --- Skill-content helpers (for non-Claude LLM frameworks) ---
