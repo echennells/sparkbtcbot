@@ -1,0 +1,13 @@
+# Keeps the GitHub Actions pins current. Every `uses:` in .github/workflows is
+# pinned to a full commit hash with its release in a comment, so a tag that is
+# moved later cannot change what runs; Dependabot proposes the new hash and
+# comment together. The cooldown keeps a release out until it is a week old:
+# the same reasoning as the npm age gate, and nothing here is ever urgent.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

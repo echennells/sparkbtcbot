@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only unless a job says otherwise. Without this the jobs got the repo's
+# default token, and two of them run dependency code.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -14,10 +19,12 @@ jobs:
       matrix:
         node-version: [20, 22, 24]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -31,7 +38,7 @@ jobs:
       # that is the control that stops a dependency executing code during
       # `npm ci`.
       - name: Harden package managers
-        uses: echennells/supply-chain-hardening/action@v2
+        uses: echennells/supply-chain-hardening/action@4ff09089ba47bcee9b95b8b722f00049459d68a3 # v2.2.0
         with:
           ecosystems: npm
 
@@ -50,11 +57,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
@@ -62,7 +69,7 @@ jobs:
         run: npm install -g npm@11.21.0
 
       - name: Harden package managers
-        uses: echennells/supply-chain-hardening/action@v2
+        uses: echennells/supply-chain-hardening/action@4ff09089ba47bcee9b95b8b722f00049459d68a3 # v2.2.0
         with:
           ecosystems: npm
 
@@ -79,15 +86,19 @@ jobs:
   # (audit is lockfile-based, node-version-independent). --audit-level=high keeps
   # dev-only transitive moderates (e.g. postcss/protobufjs) from redding the build
   # while still failing hard on a high/critical.
+  #
+  # Installs nothing: npm audit reads package-lock.json, and gives the same
+  # answer with no node_modules (checked 2026-12-07). The `npm ci` this job used
+  # to run was the only install in CI without the hardening step, so dependency
+  # install scripts ran here.
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
       - name: Audit dependencies (fail on high/critical)
         run: npm audit --audit-level=high

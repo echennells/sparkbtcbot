@@ -29,16 +29,21 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       # No npm cache: a restored cache is served locally, so Socket Firewall,
       # a network proxy, would never see those packages. Measured 2026-11-07:
       # the same `sfw npm ci` takes 2 s warm and 33 s cold.
-      - uses: actions/setup-node@v4
+      # package-manager-cache: setup-node v5+ caches on its own when
+      # package.json names a packageManager. v4 does not know the input and
+      # only logs a warning; it is here so a version bump cannot turn the
+      # cache on in a release.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+          package-manager-cache: false
 
       # Pinned, not @latest: an unpinned npm install ran before the hardening
       # step and so was not age-gated. 11.21.0 has min-release-age (11.10.0+).
@@ -52,7 +57,7 @@ jobs:
       # age gate is written and enforced by nothing.
       #
       - name: Harden package managers
-        uses: echennells/supply-chain-hardening/action@v2
+        uses: echennells/supply-chain-hardening/action@4ff09089ba47bcee9b95b8b722f00049459d68a3 # v2.2.0
         with:
           ecosystems: npm
 
@@ -77,7 +82,7 @@ jobs:
       # Assert the hardening is in FORCE, not merely applied. After the install
       # so it also catches anything the install changed.
       - name: Verify hardening is in effect
-        uses: echennells/supply-chain-hardening/action/verify@v2
+        uses: echennells/supply-chain-hardening/action/verify@4ff09089ba47bcee9b95b8b722f00049459d68a3 # v2.2.0
 
       # A tag that fails tests must not ship.
       - name: Run tests
@@ -109,16 +114,17 @@ jobs:
       contents: write # create the GitHub Release for the tag
       id-token: write # OIDC: trusted-publishing auth + provenance signing
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       # No npm cache: the test job's cache is written after dependency code
       # has run, and this job installs nothing that would use it.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false # see the test job
 
       # Trusted publishing needs a current npm (the runner's bundled one is too
       # old to speak OIDC to the registry). Same pin as the test job.

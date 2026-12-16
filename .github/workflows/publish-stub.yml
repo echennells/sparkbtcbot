@@ -22,23 +22,29 @@ on:
 
 permissions:
   contents: read
-  id-token: write # OIDC: trusted-publishing auth + provenance signing
 
 jobs:
   publish-stub:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC: trusted-publishing auth + provenance signing
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
 
       # Trusted publishing needs a current npm (the runner's bundled one is too
-      # old to speak OIDC to the registry).
+      # old to speak OIDC to the registry). Pinned, as in publish.yml: this job
+      # holds the id-token, and npm@latest would run whatever npm release came
+      # out minutes ago, with the power to publish `sparkbtcbot`.
       - name: Update npm
-        run: npm install -g npm@latest
+        run: npm install -g npm@11.21.0
 
       # npm spends name@version permanently, so a repeat publish is a hard 403.
       # Fail here with a message that says what to do instead of in the publish.
