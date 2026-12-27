@@ -73,10 +73,8 @@ jobs:
         with:
           ecosystems: npm
 
-      - name: Install Socket Firewall
-        run: |
-          npm install -g sfw@2.0.6
-          sfw --version
+      - name: Install Socket Firewall (pinned binary)
+        run: .github/scripts/install-sfw.sh
 
       - name: Install dependencies
         run: sfw npm ci

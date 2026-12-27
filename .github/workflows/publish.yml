@@ -66,15 +66,14 @@ jobs:
       # the action's `intel: sfw`: that installs it with sudo into a root-owned
       # directory, where sfw can't create its binary cache (EACCES), which
       # failed the v0.9.0 publish closed. This job holds no id-token, so sfw
-      # and the binary it downloads can't mint the publishing identity.
-      # `sfw --version` downloads that binary, so a broken install fails here,
-      # by name. ci.yml runs the same steps, so this breaks on a push, not on
-      # a tag. If Socket is unreachable sfw fails open; a broken install fails
-      # closed.
-      - name: Install Socket Firewall
-        run: |
-          npm install -g sfw@2.0.6
-          sfw --version
+      # and its binary can't mint the publishing identity. The binary is
+      # pinned and checked (.github/scripts/install-sfw.sh): fetching it
+      # through GitHub's rate-limited API failed this step three times.
+      # `sfw --version` runs it, so a broken install fails here, by name.
+      # ci.yml runs the same script, so this breaks on a push, not on a tag.
+      # If Socket is unreachable sfw fails open; a broken install fails closed.
+      - name: Install Socket Firewall (pinned binary)
+        run: .github/scripts/install-sfw.sh
 
       - name: Install dependencies
         run: sfw npm ci
