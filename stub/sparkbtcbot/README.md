@@ -16,15 +16,17 @@ npm install sparkbtcbot-skill
 npm exec --no -- sparkbtcbot <command>
 ```
 
+## License
+
+MIT. Provided as is, without warranty of any kind: see [`LICENSE`](./LICENSE)
+for the full text.
+
 ## Publishing (maintainers)
 
-This stub is published manually and should almost never change:
-
-```bash
-cd stub/sparkbtcbot
-npm publish --access public
-```
-
-(First publish requires `npm login`. It is deliberately NOT wired into the
-repo's tag-triggered publish workflow — its version is independent of
-`sparkbtcbot-skill` and churn here would only add noise.)
+This stub should almost never change. To publish a new version, bump the
+version in `package.json`, push it to `main`, and run the repo's **Publish stub**
+workflow by hand (`.github/workflows/publish-stub.yml`). It publishes with npm
+trusted publishing and provenance, so no npm token exists anywhere. It is
+deliberately NOT wired into the tag-triggered publish workflow: its version is
+independent of `sparkbtcbot-skill`, and a repeat version would fail the real
+release. Only the first version, 0.1.0, was published by hand.
