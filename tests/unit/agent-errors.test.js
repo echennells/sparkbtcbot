@@ -308,6 +308,12 @@ describe("SDK errors: classified in place, never re-wrapped", () => {
     expect(classifySdkError(sspDown())).toMatchObject({ name: "SparkRequestError", code: "SPARK_UNAVAILABLE", retryable: "yes" });
     expect(classifySdkError(sspRefused())).toMatchObject({ name: "SparkRequestError", code: "SPARK_REFUSED", retryable: "no" });
     expect(classifySdkError(new SparkAuthenticationError("Authentication failed", {}))).toMatchObject({ code: "SPARK_REFUSED", retryable: "no" });
+    // spark-sdk 0.17.1: the wallet now checks an operator's or the SSP's
+    // sign-in challenge before signing it, and refuses a bad one with this
+    // class. That is a refusal, never an outage to retry through.
+    const refusedChallenge = new SparkAuthenticationError("Refused to sign the sign-in challenge", {});
+    expect(isConnectionFailure(refusedChallenge)).toBe(false);
+    expect(classifySdkError(refusedChallenge)).toMatchObject({ code: "SPARK_REFUSED", retryable: "no" });
   });
 
   it("leaves an error this package already coded alone", () => {
