@@ -251,6 +251,10 @@ export async function main() {
     stdout.write("  npm exec --no -- sparkbtcbot limits set --daily-budget 20000 --max-payment 5000\n");
     stdout.write("Limits stop mistakes and loops, not a hijacked agent: keep the balance small.\n");
   }
+  // The README's Disclaimer, in one line, at the moment someone starts
+  // trusting this with money.
+  stdout.write("\nsparkbtcbot is provided as is, without warranty (MIT License). Fund this wallet\n");
+  stdout.write("only with what you can afford to lose.\n");
 }
 
 // Run main() only when executed directly (node script.js), not when this
