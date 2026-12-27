@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 — 2026-12-27
+
+spark-sdk 0.17.1, a proxy fix for sandboxed agents, CI that a moved tag or a rate limit can't change, and a 12% smaller SKILL.md. Behind a proxy set only as uppercase `HTTPS_PROXY`, setup used to time out; every wallet this package opens now routes gRPC and Node's HTTP through that proxy, after checking the value, and never prints it. Every GitHub Action is pinned to a commit and kept current by Dependabot, Socket Firewall's binary is pinned and checksummed, and the stub package's publish job no longer installs `npm@latest` next to its publishing token. SKILL.md lost 4.5 KB with every rule kept, and gained what a field report asked for: the invoice QR as a completion step, three plain phrases for where a payment stands, and a short, honest answer to "can the company take my money?". A review on 2026-12-27 (16 findings, none critical or high) shaped the proxy code and the reworded rules. The unit suite (1,128), the read-only and the funded REGTEST tiers pass on spark-sdk 0.17.1, and the eval suite (77) passes after its fixes.
 
 ### Upgrading from 0.11
 
