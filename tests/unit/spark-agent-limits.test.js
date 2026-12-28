@@ -25,7 +25,7 @@ const sparkInvoice = (amount, id) => encodeSparkAddress({
 });
 const invoice2000 = async () => {
   const md = await readFile("node_modules/light-bolt11-decoder/README.md", "utf8");
-  return freshInvoice(md.match(/lnbc20u[a-z0-9]+/)[0]);
+  return freshInvoice(md.match(/lnbc20u[a-z0-9]+/)[0], undefined, { prefix: "lnbcrt20u" });
 };
 
 const ENV = ["SPARK_LIMITS_PATH", "SPARK_LEAF_VAULT", "SPARK_DAILY_BUDGET_SATS", "SPARK_SPEND_LEDGER_PATH"];
@@ -52,6 +52,7 @@ const mkWallet = () => {
   const ok = (value) => vi.fn(async () => value);
   return {
     getSparkAddress: ok(TO),
+    getIdentityPublicKey: ok("03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248"),
     transfer: ok({ id: "t1" }),
     getLightningSendFeeEstimate: ok(5),
     payLightningInvoice: ok({ id: "ln1", paymentPreimage: "00".repeat(32) }),
@@ -69,7 +70,7 @@ const mkWallet = () => {
     getBalance: ok({ satsBalance: { available: 10_000n, owned: 10_000n, incoming: 0n }, tokenBalances: new Map() }),
   };
 };
-const calledNames = (wallet) => Object.entries(wallet).filter(([n, f]) => n !== "getSparkAddress" && f.mock.calls.length).map(([n]) => n);
+const calledNames = (wallet) => Object.entries(wallet).filter(([n, f]) => !["getSparkAddress", "getIdentityPublicKey"].includes(n) && f.mock.calls.length).map(([n]) => n);
 
 // One call per gated method, with the operation the limits name it by.
 const CALLS = [

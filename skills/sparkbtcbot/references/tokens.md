@@ -31,6 +31,8 @@ const txId = await wallet.transferTokens({
 console.log("Token transfer:", txId);
 ```
 
+Through `SparkAgent`, the user's token limits apply (`sparkbtcbot limits set --token`, `--other-tokens`), and a token send may ask first (`SKILL.md` → When a payment needs a yes).
+
 ## Batch Transfer Tokens
 
 Multiple recipients in a single transaction:

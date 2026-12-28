@@ -8,7 +8,7 @@ import { mkdtemp, rm, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SparkValidationError, SparkRequestError, decodeSparkAddress, encodeSparkAddress } from "@buildonspark/spark-sdk";
-import { PRE_SEND_VALIDATION_MESSAGES, SPARK_INVOICE_CHECK_MESSAGES, NO_LIGHTNING_SWAP, provesNothingSent, preSendCode, sparkInvoiceCheck, sendOutcomeOf, PaymentCommittedError } from "../../lib/payment-outcome.js";
+import { WITHDRAW_PRE_SIGN_MESSAGES, withdrawalNotSigned, withdrawalFeeChanged, withdrawalAlreadyOpen, PRE_SEND_VALIDATION_MESSAGES, SPARK_INVOICE_CHECK_MESSAGES, NO_LIGHTNING_SWAP, provesNothingSent, preSendCode, sparkInvoiceCheck, sendOutcomeOf, PaymentCommittedError } from "../../lib/payment-outcome.js";
 import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
 import { freshInvoice } from "../helpers/bolt11.js";
 
@@ -67,6 +67,49 @@ describe("provesNothingSent", () => {
       expect(raised, `"${m}" is no longer raised by spark-sdk — re-audit lib/payment-outcome.js`).toBe(true);
     }
     for (const m of POST_SEND_VALIDATION_MESSAGES) expect(src.includes(`new SparkValidationError("${m}`)).toBe(true);
+  });
+});
+
+describe("withdrawal errors raised before any coin is signed over", () => {
+  it("each is still raised by the installed SDK, and all of them before withdraw() signs", async () => {
+    const src = await sdkSource();
+    for (const m of WITHDRAW_PRE_SIGN_MESSAGES) expect(src.includes(m), `"${m}" is gone from spark-sdk: re-audit WITHDRAW_PRE_SIGN_MESSAGES`).toBe(true);
+    const from = src.indexOf('"Failed to request coop exit"');
+    const at = (call) => src.indexOf(call, from);
+    const signs = at("getConnectorRefundSignatures(");
+    for (const step of ['"SSP coop exit response missing L1 transaction fields"', "validateCoopExitPayoutTransaction("]) {
+      expect(at(step), step).toBeGreaterThan(from);
+      expect(at(step), `${step} now comes after the signature`).toBeLessThan(signs);
+    }
+  });
+
+  // Hosted REGTEST, 2026-12-28: after a payout check failed, the next try got
+  // this and read as "may have gone through".
+  it("the payment service refusing the request itself counts, by that request's name only", async () => {
+    const refused = (operation) => new SparkRequestError("Failed to execute GraphQL query", {
+      method: "POST", error: new Error(`Request ${operation} failed. [{"message":"One user can only have one coop exit request at a time.","extensions":{"error_name":"SparkRequestAlreadyExistException"}}]`),
+    });
+    for (const op of ["RequestCoopExit", "RequestCoopExitWithSilentPaymentProof"]) {
+      expect(withdrawalNotSigned(refused(op)), op).toBe(true);
+      expect(withdrawalAlreadyOpen(refused(op)), op).toBe(true);
+      expect(withdrawalFeeChanged(refused(op)), op).toBe(false);
+    }
+    // After the signature, or quoted inside another error.
+    for (const e of [refused("CompleteCoopExit"), new Error(refused("RequestCoopExit").message), new SparkRequestError("deadline", { error: refused("RequestCoopExit") })]) {
+      expect(withdrawalNotSigned(e), e.message).toBe(false);
+      expect(withdrawalAlreadyOpen(e)).toBe(false);
+    }
+    const src = await sdkSource();
+    for (const made of ['requestCoopExitMutation("RequestCoopExit"', 'requestCoopExitMutation("RequestCoopExitWithSilentPaymentProof"', "mutation CompleteCoopExit"]) expect(src.includes(made), `${made} is gone from spark-sdk`).toBe(true);
+    const from = src.indexOf('"Failed to request coop exit"');
+    expect(src.lastIndexOf(".requestCoopExit(", from), "requested before it is checked").toBeGreaterThan(from - 1_000);
+    expect(src.slice(from, src.indexOf("completeCoopExit(", from))).not.toMatch(/\.requestCoopExit\(/);
+  });
+
+  it("nothing else counts, and only the payout check means the fee changed", () => {
+    for (const m of WITHDRAW_PRE_SIGN_MESSAGES) expect(withdrawalNotSigned(new Error(`${m} [field: x]`))).toBe(true);
+    for (const e of [new Error("deadline exceeded"), new Error("Failed to request coop"), null]) expect(withdrawalNotSigned(e)).toBe(false);
+    expect(WITHDRAW_PRE_SIGN_MESSAGES.filter((m) => withdrawalFeeChanged(new Error(m)))).toEqual(["SSP cooperative exit transaction does not pay the requested withdrawal address for the expected amount"]);
   });
 });
 
@@ -151,6 +194,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
     let sdkCalls = 0;
     const wallet = {
       getSparkAddress: async () => "sp1from",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => { sdkCalls++; throw new Error("deadline exceeded"); },
     };
@@ -160,6 +204,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
         code: "PAYMENT_COMMITTED", settled: null, op: "lightning_pay",
         message: expect.stringMatching(/Retrying THIS invoice through payLightningInvoice is safe/),
       });
+      await rm(process.env.SPARK_APPROVALS_PATH, { recursive: true, force: true }); // its process was killed: only the dedup store knows
     }
     // 2 × 2,000 counted; a third 2,000 would pass 5,000 — refused before the SDK
     await expect(agent.payLightningInvoice(inv, { maxAmountSats: 3000 })).rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
@@ -170,6 +215,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
     const inv = await invoice2000();
     const wallet = {
       getSparkAddress: async () => "sp1from",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => { throw new SparkValidationError("maxFeeSats does not cover fee estimate", { field: "maxFeeSats" }); },
     };
@@ -191,6 +237,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
       const calls = [];
       const wallet = {
         getSparkAddress: async () => "sp1from",
+        getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
         getLightningSendFeeEstimate: async () => 5,
         payLightningInvoice: async (args) => {
           calls.push(args.preferSpark);
@@ -219,6 +266,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
     const id = "0193f1a2-7b7c-7cc3-8a9e-2b1f0c3d4e5f";
     const wallet = {
       getSparkAddress: async () => "sp1from",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => { throw new Error(`ALREADY_EXISTS: transfer ${id} cannot be matched to this request`); },
     };
@@ -241,6 +289,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
     const to = encodeSparkAddress({ identityPublicKey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", network: "MAINNET" });
     const wallet = {
       getSparkAddress: async () => "sp1from",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       transfer: async () => { throw quotingPostSend(); },
     };
     const agent = new SparkAgent(wallet, "MAINNET");
@@ -253,6 +302,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
     const ids = [];
     const wallet = {
       getSparkAddress: async () => "sp1from",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async ({ transferId }) => {
         ids.push(String(transferId));
@@ -267,6 +317,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
     });
     expect(await agent.spendStatus()).toMatchObject({ spentSats: 2005 }); // 2,000 sats + the 5-sat fee estimate
     expect(await readdir(join(dir, "ln-dedup"))).toHaveLength(1);
+    await rm(process.env.SPARK_APPROVALS_PATH, { recursive: true, force: true }); // its process was killed: only the dedup store knows
     await expect(agent.payLightningInvoice(inv, { maxAmountSats: 3000 })).resolves.toMatchObject({ dedupReused: true });
     expect(ids).toHaveLength(2);
     expect(ids[1]).toBe(ids[0]);
@@ -279,6 +330,7 @@ describe("an unknown payment outcome stays counted against the budget", () => {
     const G = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     const wallet = {
       getSparkAddress: async () => "sp1from",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       transfer: async ({ receiverSparkAddress }) => {
         decodeSparkAddress(receiverSparkAddress, "MAINNET");
         throw new Error("unreachable: the decode must throw first");

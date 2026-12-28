@@ -251,6 +251,17 @@ describe("reserve(): one spend gate across processes and ledger objects", () => 
     expect(await spent()).toBe(3_000);
   });
 
+  it("an id counts once, for itself and for the list it is part of, until it is undone", async () => {
+    const ledger = createSpendLedger({ path, budgetSats: 2_500 });
+    expect(await ledger.reserve(1_000, "x", { id: "call" })).toMatchObject({ id: "call", sats: 1_000 });
+    for (const id of ["call", "call/0", "call/1"]) expect(await ledger.reserve(9_000, "x", { id })).toBe(null);
+    expect(await spent()).toBe(1_000);
+    await ledger.unrecord("call");
+    for (const id of ["call/0", "call/1"]) await ledger.reserve(1_000, "x", { id });
+    expect(await spent()).toBe(2_000);
+    await expect(ledger.reserve(1_000, "x", { id: "call/10" })).rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
+  });
+
   it("unrecord and record take the same lock: an undo can't erase a spend recorded meanwhile", async () => {
     const a = createSpendLedger({ path, budgetSats: 10_000 });
     const b = createSpendLedger({ path, budgetSats: 10_000 });

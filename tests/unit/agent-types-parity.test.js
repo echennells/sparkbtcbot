@@ -193,9 +193,9 @@ const argLiterals = (text, callee, index) => {
 // Codes a piece of source raises itself: annotateError's code argument (a
 // literal or a ternary of literals; a variable is followed by the helper
 // table instead), `code: "…"` / `code = "…"` (code tables, defaults),
-// transfer-ids' frame() code, storageError(), new PaymentCommittedError().
+// transfer-ids' frame() code, payment-holds' fail() code, storageError(), new PaymentCommittedError().
 function codesRaised(text) {
-  const codes = new Set([...argLiterals(text, "annotateError", 1), ...argLiterals(text, "frame", 2)]);
+  const codes = new Set([...argLiterals(text, "annotateError", 1), ...argLiterals(text, "frame", 2), ...argLiterals(text, "fail", 0)]);
   for (const m of text.matchAll(/\bcode(?: =|:)\s*"([A-Z][A-Z0-9_]*[A-Z0-9])"/g)) codes.add(m[1]);
   if (/\bstorageError\(/.test(text)) codes.add("STORAGE_ERROR");
   if (/\bnew PaymentCommittedError\(/.test(text)) codes.add("PAYMENT_COMMITTED");
@@ -266,9 +266,12 @@ const LIB_CALLS = [
   [/\bledger\.(?:reserve|assertCanSpend)\(/, ["SPEND_BUDGET_EXCEEDED", ...LEDGER_READ], "lib/spend-ledger.js"],
   [/\bledger\.(?:record|status)\(/, LEDGER_READ, "lib/spend-ledger.js"],
   [/\breadLimits\(/, ["LIMITS_UNREADABLE"], "lib/spending-limits.js"],
-  [/\.#l402Store\.(?:read|list)\(/, ["L402_HOLD_UNREADABLE", "STORAGE_ERROR"], "lib/l402-holds.js"],
-  [/\.#l402Store\.(?:claim|put|remove|removeSync|count)\(/, ["STORAGE_ERROR"], "lib/l402-holds.js"],
+  [/\.#l402Store\.(?:read|readAside|list)\(/, ["L402_HOLD_UNREADABLE", "STORAGE_ERROR"], "lib/l402-holds.js"],
+  [/\.#l402Store\.(?:claim|put|remove|removeSync|count|change|setAside|dropAside)\(/, ["STORAGE_ERROR"], "lib/l402-holds.js"],
   [/\.#lnDedup\.idForInvoice\(/, ["TRANSFER_ID_CONFLICT", "CONCURRENT_PAYMENT_ATTEMPT", "DEDUP_ENTRY_UNREADABLE", "STORAGE_ERROR"], "lib/transfer-ids.js"],
+  // The invoice codes pay() also raises belong to the methods that pay one.
+  [/\.#holds\.pay\(/, ["APPROVAL_REQUIRED", "APPROVAL_DECLINED", "APPROVALS_FULL", "APPROVALS_UNREADABLE", "BAD_INPUT", "CONCURRENT_PAYMENT_ATTEMPT", "PAYMENT_COMMITTED", "PAYMENT_ALREADY_SETTLED", "TRANSFER_ID_CONFLICT", "STORAGE_ERROR"], "lib/payment-holds.js"],
+  [/\.#holds\.(?:list|get|known)\(/, ["APPROVALS_UNREADABLE", "STORAGE_ERROR"], "lib/payment-holds.js"],
   [/\bsparkWalletOptions\(/, ["BAD_INPUT"], "lib/wallet-options.js"],
 ];
 
@@ -279,6 +282,8 @@ const CAUGHT = new Set([
 ]);
 // Codes a callee raises that can't come out of this member.
 const NOT_FROM = {
+  constructor: { SPARK_UNAVAILABLE: "the approver reads the wallet's key later, not here", SPARK_REFUSED: "the same" },
+  "#authorize": { APPROVALS_UNREADABLE: "only a method that can ask reads the holds", STORAGE_ERROR: "the same" },
   "#activeLedger": { BAD_INPUT: "createSpendLedger gets no budget there, so its one check can't fail" },
   "#syncL402": { STORAGE_ERROR: "a failed write warns and keeps the copy in memory" },
   "#l402HeldSummary": { L402_HOLD_UNREADABLE: "listed as reason \"unreadable\"", STORAGE_ERROR: "an unlistable store lists nothing" },
@@ -287,12 +292,19 @@ const NOT_FROM = {
     SPEND_LEDGER_MISSING: "reported as a problem", SPEND_LEDGER_BAD_SIGNATURE: "reported as a problem",
     SPEND_LEDGER_UNREADABLE: "reported as a problem", STORAGE_ERROR: "reported as SPEND_LEDGER_UNREADABLE",
   },
+  "#approvalsStatus": { APPROVALS_UNREADABLE: "reported as a problem", STORAGE_ERROR: "reported as APPROVALS_UNREADABLE" },
+  "#payTokens": {
+    SPEND_BUDGET_EXCEEDED: "the sats budget never counts tokens", SPEND_LEDGER_MISSING: "the same",
+    SPEND_LEDGER_BAD_SIGNATURE: "the same", SPEND_LEDGER_UNREADABLE: "the same", TRANSFER_ID_CONFLICT: "a token send has no id to choose",
+  },
+  withdraw: { TRANSFER_ID_CONFLICT: "a withdrawal has no id to choose", PAYMENT_ALREADY_SETTLED: "only an invoice is refused as paid; a repeat gets the earlier result" },
+  "#lookAtL402": { L402_HOLD_UNREADABLE: "the holds turn a look that fails into PAYMENT_COMMITTED", STORAGE_ERROR: "the same" },
+  payLightningInvoice: { PREIMAGE_MISMATCH: "only payAndSettle has it wait for the preimage, and lists it" },
+  "#sendLightning": { PREIMAGE_MISMATCH: "the holds read it as a payment in doubt: PAYMENT_COMMITTED" },
   fetchL402: {
-    PREIMAGE_MISMATCH: "the URL is held as L402_NO_PROOF and PAYMENT_COMMITTED thrown",
     PAYMENT_ALREADY_SETTLED: "the purchase is held and PAYMENT_COMMITTED thrown",
     PAYMENT_HASH_MISMATCH: "fetchL402 never passes expectedPaymentHash",
     AMOUNT_MISMATCH: "fetchL402 never passes amountSats",
-    TRANSFER_ID_CONFLICT: "fetchL402 never passes transferId",
   },
 };
 
@@ -409,7 +421,7 @@ describe("spark-agent.d.ts ↔ the shipped SparkAgent", () => {
       const text = units.get(unitOf(name)).text;
       // In the signature, or in the options bag the body destructures (F29).
       const takes = /\bdryRun\s*=\s*false\b/.test(text.split("\n")[0]) || /const \{[^\n]*\bdryRun\s*=\s*false\b[^\n]*\} = options;/.test(text) ||
-        /\bpayOptions\.dryRun\b/.test(text);
+        text.includes("this.payLightningInvoice(bolt11, { ...payOptions");
       const tagged = tagsOf(sigs[0].doc).dryRun;
       if (takes !== (tagged.length === 1 && tagged[0] === "read")) problems.push(`${name}: takes dryRun ${takes}, tagged ${tagged.join(",") || "none"}`);
     }

@@ -26,7 +26,7 @@ Teaches Claude Code how to give AI agents Bitcoin capabilities using the Spark L
 lib/
   agent-errors.js                     # error-code registry: every error carries code + retryable (yes/no/check-first) + nextStep
   atomic-file.js                      # the one atomic writer (temp+fsync+link/rename+dir-fsync)
-  file-lock.js                        # <file>.lock around a read-modify-write (spend ledger, limits): one writer across processes
+  file-lock.js                        # <file>.lock around a read-modify-write (spend ledger, limits, holds): one writer across processes
   encrypted-seed.js                   # scrypt + AES-256-GCM seed file helper
   leaf-vault.js                       # SDK-free recovery-bundle persistence + shape validation
   fee-guards.js                       # fee/amount ceilings for sends, claims, withdrawals
@@ -38,7 +38,11 @@ lib/
   l402-holds.js                       # unfinished fetchL402 purchases on disk (~/.spark/l402-holds/): claimed before paying, finished by the next process
   wallet-privacy.js                   # SDK-free: turn the operators' per-wallet privacy setting on (wallets are public by default)
   recipients-allowlist.js             # opt-in outbound allowlist guardrail
-  spending-limits.js                  # the user's limits, set in chat: daily budget, per-payment cap, ops, recipients (~/.spark/limits.json)
+  spending-limits.js                  # the user's limits, set in chat: daily budget, per-payment cap, ops, recipients, ask-first and token rules (~/.spark/limits.json); loosening needs the user's words
+  payment-intent.js                   # no Node, no SDK: what a payment is (canonical JSON, the bytes to hash) and the question shown to the user
+  payment-holds.js                    # payments that asked or ended in doubt (~/.spark/approvals/): the state machine that makes one yes pay at most once; and who counts as known to askNewRecipients (known-recipients.json)
+  approver.js                         # who answers the question: the chat approver, answerHold(). Stops mistakes, not a hijacked agent
+  find-payment.js                     # no Node, no SDK: find a token send or withdrawal in the history, never resend
   wallet-options.js                   # sparkWalletOptions: every wallet opens with the SDK's fee ladders OFF (default ON since 0.13)
   proxy-env.js                        # applyProxyEnv: a proxy set as uppercase HTTPS_PROXY reaches gRPC (lowercase only) and fetch
   index.js / index.d.ts               # npm entry (also exports ./leaf-vault subpaths)
@@ -57,8 +61,9 @@ skills/
       leaf-vault.js                   # snapshotLeafVault / verifyVault / enableLeafVault (library)
       leaf-vault-cli.js               # `npm run leaf-vault [-- verify]` — snapshot/verify CLI
       viewer-key.js                   # `sparkbtcbot viewer` — read-only access to a private wallet: status/grant(y/N)/revoke/pubkey/balance
-      limits-cli.js                   # `sparkbtcbot limits [show|set|clear]` — no TTY; says when a change loosens a limit
-      rotate.js                       # `sparkbtcbot rotate [--execute|--resume|--check-old [--sweep]]` — sweep to a fresh seed, old one kept
+      limits-cli.js                   # `sparkbtcbot limits [show|set|clear]` — no TTY; loosening needs --user-said
+      approve-cli.js                  # `sparkbtcbot approve|decline|forget <id>`, `approvals [--all]` — record the user's answer; never sends
+      rotate.js                       # `sparkbtcbot rotate [--execute [--leave-unsettled]|--resume|--check-old [--sweep]]` — sweep to a fresh seed, old one kept
       balance-and-deposits.js
       payment-flow.js
       token-operations.js
@@ -106,6 +111,7 @@ SPARK_NETWORK=MAINNET
 # SPARK_DAILY_BUDGET_SATS=50000           # opt-in rolling-24h cumulative spend budget (bounds send loops)
 # SPARK_SPEND_LEDGER_PATH=/custom/path    # spend-ledger location (default ~/.spark/spend-ledger.json)
 # SPARK_LIMITS_PATH=/custom/path          # the user's spending limits (default ~/.spark/limits.json; set with `sparkbtcbot limits`)
+# SPARK_APPROVALS_PATH=/custom/dir        # payments that asked first or are in doubt (default ~/.spark/approvals/)
 # SPARK_LN_DEDUP=off                      # opt out of the persisted Lightning payment-dedup transferId
 # SPARK_LN_DEDUP_PATH=/custom/dir         # dedup-store directory (default ~/.spark/ln-dedup/)
 # SPARK_L402_HOLDS_PATH=/custom/dir       # unfinished L402 purchases (default ~/.spark/l402-holds/)

@@ -18,6 +18,7 @@ vi.mock("../../lib/recipients-allowlist.js", async (importOriginal) => {
 const { SparkAgent } = await import("../../skills/sparkbtcbot/scripts/spark-agent.js");
 const { testSparkAddress } = await import("../helpers/spark-address.js");
 
+const TO = testSparkAddress("MAINNET");
 const origVault = process.env.SPARK_LEAF_VAULT;
 beforeEach(() => { process.env.SPARK_LEAF_VAULT = "off"; });
 afterEach(() => {
@@ -29,6 +30,7 @@ const mkAgent = () => {
   const calls = { transfer: null, createInvoice: null };
   const wallet = {
     getSparkAddress: async () => "sp1from",
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     transfer: async (args) => { calls.transfer = args; return { id: "t1", status: "PENDING" }; },
     createLightningInvoice: async (args) => { calls.createInvoice = args; return { invoice: { encodedInvoice: "lnbc1" } }; },
   };
@@ -38,14 +40,14 @@ const mkAgent = () => {
 describe("transfer amount normalization (bigint footgun)", () => {
   it("forwards a BigInt amount to the SDK as a plain Number", async () => {
     const { agent, calls } = mkAgent();
-    await agent.transfer({ to: "sp1to", amount: 8258n });
+    await agent.transfer({ to: TO, amount: 8258n });
     expect(calls.transfer.amountSats).toBe(8258);
     expect(typeof calls.transfer.amountSats).toBe("number"); // NOT bigint — the SDK rejects bigint
   });
 
   it("accepts a plain number unchanged", async () => {
     const { agent, calls } = mkAgent();
-    await agent.transfer({ to: "sp1to", amount: 8258 });
+    await agent.transfer({ to: TO, amount: 8258 });
     expect(calls.transfer.amountSats).toBe(8258);
   });
 
@@ -57,14 +59,14 @@ describe("transfer amount normalization (bigint footgun)", () => {
 
   it("throws a CLEAR wrapper error on a non-integer amount, before the SDK is called", async () => {
     const { agent, calls } = mkAgent();
-    await expect(agent.transfer({ to: "sp1to", amount: 1.5 }))
+    await expect(agent.transfer({ to: TO, amount: 1.5 }))
       .rejects.toThrow(/SparkAgent\.transfer: amount must be a non-negative integer below 2\^53/);
     expect(calls.transfer).toBeNull(); // never reached the SDK
   });
 
   it("throws on an out-of-range BigInt (genuinely > 2^53) rather than silently truncating", async () => {
     const { agent, calls } = mkAgent();
-    await expect(agent.transfer({ to: "sp1to", amount: 2n ** 60n }))
+    await expect(agent.transfer({ to: TO, amount: 2n ** 60n }))
       .rejects.toThrow(/out of range/);
     expect(calls.transfer).toBeNull();
   });

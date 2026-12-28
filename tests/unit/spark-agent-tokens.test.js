@@ -18,7 +18,7 @@ const TO = testSparkAddress("MAINNET");
 const mk = (overrides = {}) => {
   const calls = { transferTokens: [], batchTransferTokens: [] };
   const wallet = {
-    getSparkAddress: async () => testSparkAddress("MAINNET"),
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => testSparkAddress("MAINNET"),
     transferTokens: async (p) => { calls.transferTokens.push(p); return "txid-1"; },
     batchTransferTokens: async (o) => { calls.batchTransferTokens.push(o); return "txid-2"; },
     ...overrides,

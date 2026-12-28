@@ -33,7 +33,7 @@ const ID = "3b6f1c2a-8d4e-4f6a-9c1b-2e7d5a4f8c90";
 const OTHER_ID = "9a1e2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b";
 const invoice2000 = async () => {
   const md = await readFile("node_modules/light-bolt11-decoder/README.md", "utf8");
-  return freshInvoice(md.match(/lnbc20u[a-z0-9]+/)[0]);
+  return freshInvoice(md.match(/lnbc20u[a-z0-9]+/)[0], undefined, { prefix: "lnbcrt20u" });
 };
 // A REGTEST Lightning invoice whose fallback is a Spark invoice for 1,234 sats
 // (createLightningInvoice with includeSparkInvoice, 2026-11-28), re-stamped.
@@ -77,6 +77,7 @@ afterEach(async () => {
 
 const mkWallet = (over = {}) => ({
   getSparkAddress: vi.fn(async () => TO),
+  getIdentityPublicKey: vi.fn(async () => ME),
   transfer: vi.fn(async () => walletTransfer()),
   getLightningSendFeeEstimate: vi.fn(async () => 5),
   payLightningInvoice: vi.fn(async () => ({ id: "ln1", paymentPreimage: "00".repeat(32) })),
@@ -85,7 +86,13 @@ const mkWallet = (over = {}) => ({
   resolveSendOutcome: vi.fn(async () => ({ kind: "unknown" })),
   ...over,
 });
-const caught = (p) => Promise.resolve().then(p).then(() => null, (e) => e);
+// A Lightning payment in doubt loses its hold here, as when its process is
+// killed: these tests are about the retry that only the dedup store knows of.
+// With the hold, see spark-agent-ask-first-lightning.test.js.
+const caught = (p) => Promise.resolve().then(p).then(() => null, async (e) => {
+  if (e?.op === "lightning_pay") await rm(process.env.SPARK_APPROVALS_PATH, { recursive: true, force: true });
+  return e;
+});
 const spent = async (agent) => (await agent.spendStatus()).spentSats;
 
 describe("transfer: spark-sdk 0.16 outcomes", () => {
@@ -164,9 +171,9 @@ describe("transfer: spark-sdk 0.16 outcomes", () => {
     expect(await spent(agent)).toBe(before);
     // The same text naming another id is not this send's hold.
     const other = new SparkSendOutcomeUnknownError(ID, new Error(`an earlier send under transfer ${OTHER_ID} is unresolved`));
-    const err2 = await caught(() => new SparkAgent(mkWallet({ transfer: vi.fn(async () => { throw other; }) }), NET).transfer({ to: TO, amount: 100, transferId: ID }));
+    const err2 = await caught(() => new SparkAgent(mkWallet({ transfer: vi.fn(async () => { throw other; }) }), NET).transfer({ to: TO, amount: 101, transferId: ID }));
     expect(err2.reason).toBeUndefined();
-    expect(await spent(agent)).toBe(before + 100);
+    expect(await spent(agent)).toBe(before + 101);
   });
 
   it("a retry under a caller's transferId that fails before sending is not \"nothing was sent\" (a restarted SDK forgets the earlier send)", async () => {
@@ -215,7 +222,8 @@ describe("transfer: spark-sdk 0.16 outcomes", () => {
     wallet = mkWallet({ transfer: vi.fn(async () => { throw new SparkValidationError("Total target amount exceeds available balance"); }) });
     agent = new SparkAgent(wallet, NET);
     const before = await spent(agent);
-    await expect(agent.transfer({ to: TO, amount: 100 })).rejects.toMatchObject({ code: "INSUFFICIENT_FUNDS" });
+    // Another amount: the same payment again would meet the one in doubt.
+    await expect(agent.transfer({ to: TO, amount: 101 })).rejects.toMatchObject({ code: "INSUFFICIENT_FUNDS" });
     expect(await spent(agent)).toBe(before);
   });
 });
@@ -800,12 +808,14 @@ describe("an invoice that is already paid (spark-sdk 0.16 leaves it unknown)", (
   });
 
   it("when the operators can't be asked, or don't show it finalized, it stays PAYMENT_COMMITTED and claims nothing about who paid", async () => {
-    const inv = satsInvoice(100, 1);
-    for (const over of [
-      { querySparkInvoices: vi.fn(async () => { throw new Error("UNAVAILABLE"); }) },
-      { ...operators(inv, OTHER_ID, ME), querySparkInvoices: vi.fn(async () => finalized(inv, OTHER_ID, 1)) },
-      { ...operators(inv, OTHER_ID, ME), getTransfer: vi.fn(async () => { throw new Error("UNAVAILABLE"); }) },
-    ]) {
+    // An invoice each: a second try at one in doubt is refused.
+    for (const [i, make] of [
+      () => ({ querySparkInvoices: vi.fn(async () => { throw new Error("UNAVAILABLE"); }) }),
+      (inv) => ({ ...operators(inv, OTHER_ID, ME), querySparkInvoices: vi.fn(async () => finalized(inv, OTHER_ID, 1)) }),
+      (inv) => ({ ...operators(inv, OTHER_ID, ME), getTransfer: vi.fn(async () => { throw new Error("UNAVAILABLE"); }) }),
+    ].entries()) {
+      const inv = satsInvoice(100, i + 1);
+      const over = make(inv);
       const wallet = mkWallet({ fulfillSparkInvoice: fulfilling(inv, paidRefusal(ID)), getIdentityPublicKey: vi.fn(async () => ME), ...over });
       const err = await caught(() => new SparkAgent(wallet, NET).fulfillInvoice([{ invoice: inv }]));
       expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", failed: [{ outcome: "alreadyPaid", paidBy: undefined }] });

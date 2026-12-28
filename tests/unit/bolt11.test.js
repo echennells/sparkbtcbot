@@ -6,7 +6,9 @@ import {
   paymentHashMatches,
   invoiceSecondsRemaining,
   invoiceIsExpired,
+  invoiceDescription,
   invoiceSparkFallback,
+  invoiceSparkKeyHint,
 } from "../../lib/bolt11.js";
 import { decodeSparkAddress, getNetworkFromSparkAddress } from "@buildonspark/spark-sdk";
 import { bech32 } from "@scure/base";
@@ -140,6 +142,17 @@ describe("invoiceSparkFallback", () => {
     const fields = decodeSparkAddress(s, getNetworkFromSparkAddress(s)).sparkInvoiceFields;
     expect(fields.paymentType).toMatchObject({ type: "sats", amount: 1234 });
   });
+  it("invoiceSparkKeyHint reads the wallet key an includeSparkAddress invoice carries as a route hint", () => {
+    expect(invoiceSparkKeyHint(WITH_ADDRESS)).toMatch(/^0[23][0-9a-f]{64}$/);
+    expect(invoiceSparkKeyHint(INVOICE_7D_EXPIRY)).toBeNull();
+    expect(invoiceSparkKeyHint("lnbc1nope")).toBeNull();
+  });
+
+  it("invoiceDescription is the payee's words, or empty", () => {
+    expect(typeof invoiceDescription(INVOICE_7D_EXPIRY)).toBe("string");
+    expect(invoiceDescription("lnbc1nope")).toBe("");
+  });
+
   it("is null for an address fallback, no fallback, or garbage", () => {
     expect(invoiceSparkFallback(WITH_ADDRESS)).toBeNull();
     expect(invoiceSparkFallback(INVOICE_7D_EXPIRY)).toBeNull();

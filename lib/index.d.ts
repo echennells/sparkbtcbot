@@ -127,14 +127,30 @@ export const LIMIT_OPS: readonly LimitOp[];
 export interface SpendingLimits {
   /** Rolling-24h budget, on top of the budget in force (a seed-bound one, which overrides SPARK_DAILY_BUDGET_SATS, else the env one): the tighter wins. */
   dailyBudgetSats?: number;
-  /** Cap on each sats payment (not token transfers or fees). */
+  /** Cap on the sats one call pays, a batch counted together (not tokens or fees). */
   maxPaymentSats?: number;
   /** Only these operations may run; claim_deposit (inbound) included. */
   allowedOps?: LimitOp[];
   /** Only these recipients (Spark or L1 addresses). Lightning payments have no address: leave lightning_pay out of allowedOps to stop them. */
   allowedRecipients?: string[];
+  /** Ask the user when one call's sats, highest fee included, are above this; 0 asks every time. */
+  askAboveSats?: number;
+  /** Ask before the first payment to a recipient that isn't in allowedRecipients; Lightning always asks. */
+  askNewRecipients?: boolean;
+  /** Tokens not listed in `tokens`. Unset: "ask" when askAboveSats is set, else "allow". */
+  otherTokens?: "ask" | "deny" | "allow";
+  /** Rules per token id (btkn1…), which replace otherTokens for it. */
+  tokens?: Record<string, TokenLimits>;
   /** ISO time of the last write. */
   updatedAt?: string;
+}
+
+/** Amounts are decimal strings in the token's base units. No rule = that token is allowed freely. */
+export interface TokenLimits {
+  /** Cap on what one call pays of this token. */
+  maxPayment?: string;
+  /** Ask the user above this; "0" asks every time. */
+  askAbove?: string;
 }
 
 /** SPARK_LIMITS_PATH, else ~/.spark/limits.json. */
@@ -142,20 +158,384 @@ export function limitsPath(): string;
 export const DEFAULT_LIMITS_PATH: string;
 /** Normalized limits, or null for none; throws BAD_INPUT on an unknown key or unreadable value. */
 export function validateLimits(limits: unknown): SpendingLimits | null;
-/** null when there is no file; throws LIMITS_UNREADABLE for one that can't be read or doesn't validate. */
+/** null when none were set; throws LIMITS_UNREADABLE for a file that can't be read, doesn't validate, or has gone missing (`<path>.set` records that limits were set). */
 export function readLimits(path?: string): Promise<SpendingLimits | null>;
-/** Atomic write (mode 0600), or removal for null / no rules. Returns what was written. */
+/** Atomic write (mode 0600), or removal for null / no rules. Returns what was written. A plain writer: changeLimits asks for the user's words. */
 export function writeLimits(limits: SpendingLimits | null, path?: string): Promise<SpendingLimits | null>;
+
+/** One changed rule; `looser` when it lets the agent spend more, on more, to more recipients, or with fewer questions. */
+export interface LimitsChange {
+  rule: string;
+  /** For rule "tokens": which token. */
+  token?: string;
+  from: unknown;
+  to: unknown;
+  looser: boolean;
+}
+/**
+ * Read, compare and write under the file's lock. Loosening, or replacing a
+ * file that can't be read, throws LIMIT_CHANGE_NEEDS_USER (with `changes`)
+ * unless `userSaid` holds the user's own words. `next` may be a function of
+ * the current limits; when the file can't be read it gets the rules the file
+ * still shows, and the error.
+ */
+export function changeLimits(
+  next: SpendingLimits | null | ((current: SpendingLimits | null, unreadable: Error | null) => SpendingLimits | null | Promise<SpendingLimits | null>),
+  options?: { userSaid?: string; path?: string },
+): Promise<{ before: SpendingLimits | null; after: SpendingLimits | null; changes: LimitsChange[]; unreadable: Error | null }>;
+/**
+ * With `asks`, the user's yes would settle it; without, a yes changes
+ * nothing. A caller that can't ask treats both as a refusal.
+ */
 export function checkLimits(
-  ctx: { op: LimitOp; recipients?: string[]; amountsSats?: Array<number | null> },
+  ctx: {
+    op: LimitOp;
+    recipients?: string[];
+    /** Each sats payment the call makes; the amount rules apply to the total. */
+    amountsSats?: Array<number | null>;
+    /** The most the call may pay in fees on top (askAboveSats only). */
+    maxFeeSats?: number;
+    /** Each token payment; without it a call that can pay tokens is refused while a token rule is in force. */
+    tokens?: Array<{ tokenIdentifier: string; amount: bigint | string | number }>;
+  },
   limits: SpendingLimits | null,
-  options?: { matchRecipient?: (recipient: string, list: string[]) => boolean },
-): { allow: true } | { allow: false; rule: "allowedOps" | "allowedRecipients" | "maxPaymentSats"; reason: string };
-/** What changed; `looser` when it lets the agent spend more, on more, or to more recipients. */
-export function limitsChanges(
-  before: SpendingLimits | null,
-  after: SpendingLimits | null,
-): Array<{ rule: string; from: unknown; to: unknown; looser: boolean }>;
+  options?: {
+    matchRecipient?: (recipient: string, list: string[]) => boolean;
+    /** Paid before after a yes to askNewRecipients' question, or added by the user. */
+    knownRecipients?: string[];
+  },
+): { allow: true } | {
+  allow: false;
+  rule: Exclude<keyof SpendingLimits, "dailyBudgetSats" | "updatedAt">;
+  reason: string;
+  asks?: Array<{ rule: "askAboveSats" | "askNewRecipients" | "otherTokens" | "tokens"; reason: string }>;
+};
+export function limitsChanges(before: SpendingLimits | null, after: SpendingLimits | null): LimitsChange[];
+
+// --- Asking first: payment intents (lib/payment-intent.js) ---
+
+export type PaymentOp = "spark_transfer" | "lightning_pay" | "fulfill_spark_invoice" | "token_transfer" | "l1_withdraw" | "l402";
+export const PAYMENT_OPS: readonly PaymentOp[];
+export type AskReason = "above_limit" | "new_recipient" | "unlisted_token";
+export const ASK_REASONS: readonly AskReason[];
+
+type Units = string | number | bigint;
+export interface PaymentRecipient { kind: "spark" | "l1" | "lightning" | "l402"; id: string }
+export interface PaymentLeg { readonly asset: string; readonly amount?: string; readonly to: PaymentRecipient; readonly invoice?: string }
+/** Exactly what will leave, to whom, and the most it can cost. Amounts are decimal strings in base units. */
+export interface PaymentIntent {
+  readonly v: 1;
+  readonly network: "MAINNET" | "REGTEST";
+  /** The paying wallet's identity public key (hex). */
+  readonly payer: string;
+  readonly op: PaymentOp;
+  readonly legs: readonly PaymentLeg[];
+  readonly rail: Readonly<Record<string, string | number>>;
+  /** Missing in a draft. */
+  readonly max?: { readonly feeSats: string; readonly priceSats?: string };
+}
+export interface PaymentIntentParts {
+  v?: 1;
+  network: "MAINNET" | "REGTEST";
+  payer: string;
+  op: PaymentOp;
+  legs: ReadonlyArray<{ asset: string; amount?: Units; to?: { kind: string; id: string }; invoice?: string }>;
+  rail?: object;
+  max?: { feeSats: Units; priceSats?: Units };
+}
+export interface DescribeContext {
+  reasons?: string[];
+  limits?: { askAboveSats?: number | string; tokens?: Record<string, { askAbove?: string }> } | null;
+  usdPerBtc?: number | null;
+  feeSats?: Units;
+  priceSats?: Units;
+  requestDetails?: boolean;
+  addresses?: (string | undefined)[];
+  tokenDecimals?: Record<string, number>;
+  untrusted?: Record<string, unknown>;
+}
+/** Checked, normalized and frozen. Throws BAD_INPUT, INVOICE_INVALID, RECIPIENT_INVALID or AMOUNT_MISMATCH. */
+export function buildIntent(parts: PaymentIntentParts | PaymentIntent): PaymentIntent;
+/** The bytes whose SHA-256 is the intentHash. Needs `max`. */
+export function intentBytes(intent: PaymentIntent): Uint8Array;
+/** The bytes whose SHA-256s are the sameKeys. Takes a draft. */
+export function sameKeyBytes(intent: PaymentIntent): Uint8Array[];
+/** The question for the user, and other people's text apart from it. */
+export function describeIntent(intent: PaymentIntent, context?: DescribeContext): { question: string; untrusted: Record<string, string> };
+export function cleanText(value: unknown): string;
+export function canonicalJson(value: unknown): string;
+
+// --- Asking first: holds (lib/payment-holds.js) ---
+
+/** Default location: ~/.spark/approvals/ (one JSON file per hold). */
+export const DEFAULT_APPROVALS_DIR: string;
+/** SPARK_APPROVALS_PATH, or the default. */
+export function approvalsDir(): string;
+export function intentHash(intent: PaymentIntent): string;
+export function sameKeys(intent: PaymentIntent): string[];
+
+export type HoldState = "pending" | "approved" | "unsettled" | "returning" | "sent" | "closed";
+export interface PaymentResult { transferId?: string; txId?: string; preimage?: string; feeSats?: string; sendId?: string }
+/** What settles by itself: one transfer, one Lightning payment, one withdrawal, one token transaction. */
+export interface HoldPart {
+  legs: number[];
+  state: HoldState;
+  /** Which try this is: it goes up only on proof that the earlier one is dead. */
+  n: number;
+  transferId: string | null;
+  idReused: boolean;
+  amount: string | null;
+  sender: { pid: number; host: string; token: string; at: number; ended?: boolean } | null;
+  sendId?: string;
+  baseline?: unknown;
+  found?: unknown;
+  paymentHash?: string;
+  invoiceExpiresAt?: number;
+  result?: PaymentResult;
+  sentAt?: number;
+  /** Ids of earlier tries that can never pay. */
+  deadIds?: string[];
+  /** What the spend ledger counts this try under. */
+  charge?: string;
+  /** L402: its record (l402-holds.js) was written before the payment began. */
+  recorded?: boolean;
+  /** Sent after a yes of the user's. */
+  agreed?: boolean;
+  /** The last try was looked up, and nothing was sent under it. */
+  neverSent?: boolean;
+}
+export interface PaymentHold {
+  v: 1;
+  id: string;
+  sameKeys: string[];
+  intentHash: string;
+  intent: PaymentIntent;
+  reasons: string[];
+  notes: string[];
+  claims: Record<string, string | number>;
+  approver: "chat" | "phone";
+  ref: string | null;
+  /** Earlier payments this question told the user about. */
+  earlier: string[];
+  state: HoldState;
+  why: "declined" | "expired" | "superseded" | "forgotten" | null;
+  doubted: boolean;
+  createdAt: number;
+  expiresAt: number | null;
+  approvedUntil: number | null;
+  /** When the user last said yes; null: never. */
+  approvedAt: number | null;
+  closedAt?: number;
+  invoiceExpiresAt?: number;
+  userSaid: string | null;
+  /** The recipient was removed from the known ones meanwhile: paying this doesn't add them back. */
+  dontRemember?: boolean;
+  parts: HoldPart[];
+}
+
+/** What a rail function is told about the part it reads or sends. */
+export interface RailContext {
+  holdId: string;
+  op: PaymentOp;
+  /** The hold's own intent: on a retry, not necessarily this call's. */
+  intent: PaymentIntent;
+  part: number;
+  n: number;
+  state: HoldState;
+  legs: PaymentLeg[];
+  /** Send exactly this; null for a token batch (see legs). */
+  amount: string | null;
+  /** The approved ceilings: pass max.feeSats to the SDK as it is. */
+  max: { feeSats: string; priceSats?: string };
+  transferId: string | null;
+  sendId?: string;
+  baseline?: unknown;
+  found?: unknown;
+  paymentHash?: string;
+  invoiceExpiresAt?: number;
+  /** Transfer and transaction ids that belong to other holds: never a match. */
+  exclude: string[];
+  /** A second try under the same id. Lightning resumes first. */
+  resend: boolean;
+  /** Reserve the budget under this id (SpendLedger.reserve's `id`), so a try counts once however often it is sent. */
+  charge?: string;
+  /** L402: its record was written, so a missing one proves nothing. */
+  recorded: boolean;
+  /** When this try began (ms); 0 before one. */
+  began: number;
+  /** The user said yes to it. False for one no rule asked about, or that they declined. */
+  userApproved: boolean;
+}
+/** Who was paid: a Spark transfer's receiver key and amount, or a Lightning send's payment hash. */
+export type PaymentProof = { receiver: string; amount: Units } | { paymentHash: string };
+export type PaymentFinding =
+  | { state: "paid"; proof?: PaymentProof; result?: PaymentResult }
+  /** Proven dead: resolveSendOutcome "notSent", USER_SWAP_RETURNED, a cancelled token transaction, a failed exit with nothing left. Not taken as proof while another try could own that transaction. */
+  | { state: "notSent" }
+  /** Lightning failed; the sats are not back yet. */
+  | { state: "failed" }
+  /** NO_LIGHTNING_SWAP, and resolveSendOutcome isn't "committed". */
+  | { state: "noSwap" }
+  /** Tokens and withdrawals: a match that isn't final. `found`: its ids (a withdrawal has two). */
+  | { state: "found"; found?: string | string[] }
+  /** Unknown, no match, or several. */
+  | { state: "none" };
+export interface PaymentRail {
+  /** The SDK call. Throw the SDK's error unchanged. Without proof (or a matching preimage) an id-based send stays unsettled. */
+  send(ctx: RailContext): Promise<{ result?: PaymentResult; proof?: PaymentProof; [more: string]: unknown }>;
+  /** What became of a try. Never sends. May be asked about a hold of another op. A throw means "couldn't look". */
+  check(ctx: RailContext): Promise<PaymentFinding>;
+  /** Tokens and withdrawals: the newest history ids, read before sending. */
+  baseline?(ctx: RailContext): Promise<unknown>;
+  /** Right before every send, once claimed: reserve the budget under ctx.charge, and check the limits. A throw means this call sends nothing. The returned function undoes it on proof that nothing was sent. */
+  before?(ctx: RailContext): Promise<void | (() => unknown)>;
+  /** Before a try in doubt is sent again: throw to refuse (the caller gets PAYMENT_COMMITTED naming why), else why a rule asks now. */
+  resend?(ctx: RailContext): Promise<AskReason[]>;
+  /** The identity key a Lightning invoice's embedded Spark address pays, or null. */
+  sparkReceiver?(ctx: RailContext): string | null | Promise<string | null>;
+  /** More errors that prove nothing was sent (withdrawals). */
+  provesNothingSent?(err: unknown): boolean;
+  /** Who a transfer from the SDK paid, and how much; undefined when it doesn't say. `leg`: what it should have paid. */
+  proofOf?(transfer: unknown, leg: PaymentLeg): PaymentProof | undefined;
+}
+export interface PaymentGateResult {
+  max: { feeSats: Units; priceSats?: Units };
+  /** The cost quoted now; defaults to `max`. Above an approved ceiling, the hold is replaced by a new question. */
+  cost?: { feeSats: Units; priceSats?: Units };
+  /** Why a rule asks; empty or missing: no rule does. */
+  reasons?: AskReason[];
+  context?: DescribeContext;
+  /** L402, required: the invoice quoted. The price is what it asks for, whatever `cost` says; above max.priceSats it is refused. */
+  invoice?: string;
+  /** Spark invoices: when the first of them expires (ms). */
+  invoiceExpiresAt?: number;
+}
+export interface HeldPaymentRequest {
+  /** buildIntent's parts, without `max`. */
+  draft: PaymentIntentParts | PaymentIntent;
+  /** Refusals (throw), the quote and the rules. Runs after earlier payments were looked at; `legs` is what is still to be sent. `asking`: a question follows whatever the rules say. */
+  gate(info: { intent: PaymentIntent; legs: PaymentLeg[]; hold: PaymentHold | null; asking: boolean }): PaymentGateResult | Promise<PaymentGateResult>;
+  rail: PaymentRail;
+  /**
+   * Sends the whole call when no rule asks and nothing is in doubt, with its own budget and errors.
+   * What it returns is the one part's `raw`. Its PAYMENT_COMMITTED leaves an unsettled hold. Return `startOver`, having sent nothing, to decide again.
+   */
+  unheld?(info: { gated: PaymentGateResult; startOver: symbol; /** Reserve the budget under this id: a later try of the payment uses it too. */ charge: string }): Promise<unknown>;
+  /**
+   * What unheld's PAYMENT_COMMITTED says of each part, in order: paid, proven not sent ("approved"), or in doubt, with what is known of it.
+   * Needed with unheld when the call makes several payments.
+   */
+  unheldParts?(err: unknown, parts: Array<{ legs: number[] }>): Array<
+    | { state: "sent"; result: PaymentResult }
+    | { state: "approved" }
+    | { state?: "unsettled"; transferId?: string | null; idReused?: boolean; baseline?: unknown }>;
+  /** Tokens and withdrawals: the transactions unheld's result names, so that an identical one in doubt isn't taken for them. */
+  unheldTxs?(raw: unknown): Array<string | null | undefined>;
+  /** What a question about a hold shows besides the payment, when no gate ran. */
+  describe?(hold: PaymentHold, reasons: AskReason[]): DescribeContext | Promise<DescribeContext>;
+  claims?: Record<string, unknown>;
+  /** The hold this payment replaces: asks, unless what replaced that one was paid, which is then returned. */
+  retryOf?: string;
+  /** Pay again after a payment that went through. */
+  again?: boolean;
+  /** The caller's own id, for a call that makes one sats payment. */
+  transferId?: string;
+}
+export interface HeldPaymentResult {
+  alreadySent: boolean;
+  /** null: no rule asked and nothing went wrong, so nothing was kept. */
+  holdId: string | null;
+  sentAt: number;
+  /** `raw`: what rail.send returned, for the parts this call sent. `pays`: the legs themselves; not there without a hold. */
+  parts: Array<{ legs: number[]; pays?: PaymentLeg[]; result: PaymentResult | null; raw?: unknown }>;
+  /** Holds sent as a replacement for this one: both were paid. */
+  alsoSent?: string[];
+}
+/** `id`: a Spark identity public key, a Bitcoin address, or a website's origin. */
+export interface KnownRecipient { network: "MAINNET" | "REGTEST"; kind: "spark" | "l1" | "l402"; id: string }
+export interface PaymentHolds {
+  readonly dir: string;
+  /** Look for earlier payments, then refuse, ask (APPROVAL_REQUIRED) or send. The same call again continues. */
+  pay(request: HeldPaymentRequest): Promise<HeldPaymentResult>;
+  approve(id: string, options: { userSaid: string }): Promise<PaymentHold>;
+  decline(id: string, options?: { userSaid?: string }): Promise<PaymentHold>;
+  /** Never send it again; from ten minutes after its last try began. */
+  forget(id: string, options: { userSaid: string }): Promise<PaymentHold>;
+  withdrawQuestion(id: string): Promise<PaymentHold>;
+  /** Look once more at a payment that was given up on. true, and it reads `sent`, if it turns out paid. Never sends. */
+  recheck(id: string, rail: Pick<PaymentRail, "check" | "sparkReceiver">): Promise<boolean>;
+  /** Whether a process is sending this hold's payment right now. */
+  sending(hold: PaymentHold): boolean;
+  /** Close every question and unused yes, because their wallet is being retired. Returns how many. */
+  closeOpen(): Promise<number>;
+  list(options?: { state?: HoldState }): Promise<PaymentHold[]>;
+  get(id: string): Promise<PaymentHold | null>;
+  store(request: ApprovalRequest): Promise<PaymentHold>;
+  /** Who askNewRecipients no longer asks about: paid after a yes to that question, or added. Throws APPROVALS_UNREADABLE. */
+  known(): Promise<KnownRecipient[]>;
+  /** Loosens the limits: without the user's words it throws LIMIT_CHANGE_NEEDS_USER. false: already known. */
+  addKnown(recipient: KnownRecipient, options: { userSaid: string }): Promise<boolean>;
+  /** They count as new again. false: they weren't known. */
+  removeKnown(recipient: KnownRecipient): Promise<boolean>;
+}
+export function createPaymentHolds(options?: {
+  dir?: string;
+  clock?: () => number;
+  /** createTransferIdStore(): one id per Lightning invoice. */
+  transferIds?: Pick<ReturnType<typeof createTransferIdStore>, "idForInvoice" | "forget"> & Partial<Pick<ReturnType<typeof createTransferIdStore>, "peek">> | null;
+  /** Tests: whether a sending process still runs. */
+  isAlive?: (sender: { pid: number; host: string; token: string; at: number }, now: number) => boolean;
+  /** Tests: the file operations. */
+  io?: {
+    write?: (path: string, data: string, options: { mode?: number; exclusive?: boolean }) => Promise<unknown>;
+    remove?: (path: string) => Promise<void>;
+  };
+}): PaymentHolds;
+
+// --- Asking first: approvers (lib/approver.js) ---
+
+export interface EarlierHold { holdId: string; intentHash: string; createdAt: number; paymentHash?: string }
+export interface ApprovalRequest {
+  v: 1;
+  holdId: string;
+  intent: PaymentIntent;
+  intentHash: string;
+  claims: { reason?: string; payeeName?: string; description?: string; serviceUrl?: string; earlierTry?: number };
+  /** Phone only. */
+  retryOf?: EarlierHold;
+  /** Phone only. */
+  unanswered?: EarlierHold[];
+  createdAt: number;
+  expiresAt: number;
+}
+export type ApprovalStatus =
+  | { state: "pending" | "declined" | "expired" }
+  | { state: "approved"; intentHash: string; expiresAt: number }
+  | { state: "sending" | "returning"; intentHash: string }
+  | { state: "sent"; intentHash: string; result: { transferId?: string; txId?: string; preimage?: string; feeSats: string; paidAt: number } }
+  | { state: "not_sent"; intentHash: string; code: string; message: string }
+  | { state: "unknown"; intentHash: string; code: string; message: string; transferId?: string };
+export interface PaymentApprover {
+  readonly name: "chat" | "phone";
+  /** Who sends the money after a yes. */
+  readonly executes: "agent" | "approver";
+  /** "asks": stops mistakes, not a hijacked agent. "key": the approver holds the key. */
+  readonly enforcement: "asks" | "key";
+  readonly supports: readonly PaymentOp[];
+  payer(): Promise<{ network: string; identityPublicKey: string }>;
+  request(req: ApprovalRequest): Promise<{ ref: string; expiresAt: number }>;
+  status(ref: string, options?: { waitMs?: number }): Promise<ApprovalStatus>;
+  cancel(ref: string): Promise<ApprovalStatus>;
+}
+export function createChatApprover(options: {
+  holds?: PaymentHolds;
+  payer: () => Promise<{ network: string; identityPublicKey: string }>;
+}): PaymentApprover;
+/** Record what the user said about a hold, only after they said it in their own message. */
+export function answerHold(
+  id: string,
+  options: { answer: "approve" | "decline" | "forget"; userSaid?: string; holds?: PaymentHolds },
+): Promise<PaymentHold>;
 
 // --- Fee guardrails (bound the fee on sends, claims, and withdrawals) ---
 
@@ -396,8 +776,10 @@ export interface SpendLedger {
    * The spend gate: checks the budget and records the spend in one section
    * under the ledger's lock file, so parallel processes can't both pass the
    * same check. Throws SPEND_BUDGET_EXCEEDED like assertCanSpend; returns the
-   * entry for unrecord().
+   * entry for unrecord(). With `id` it counts once: null when an entry of that
+   * id (or of the list it is part of, the id up to its "/") is in the window.
    */
+  reserve(sats: number | bigint, operation?: string, options?: { limitSats?: number | null; id: string }): Promise<SpendLedgerEntry | null>;
   reserve(sats: number | bigint, operation?: string, options?: { limitSats?: number | null }): Promise<SpendLedgerEntry>;
   /** Append a spend and persist atomically; prunes aged-out entries. */
   record(sats: number | bigint, operation?: string): Promise<SpendLedgerEntry>;
@@ -641,6 +1023,11 @@ export type AgentErrorCode =
   | "RECIPIENT_NOT_ALLOWED"
   | "LIMIT_DENIED"
   | "LIMITS_UNREADABLE"
+  | "LIMIT_CHANGE_NEEDS_USER"
+  | "APPROVAL_REQUIRED"
+  | "APPROVAL_DECLINED"
+  | "APPROVAL_SUPERSEDED"
+  | "APPROVALS_FULL"
   | "SPEND_BUDGET_EXCEEDED"
   | "SPEND_LEDGER_MISSING"
   | "SPEND_LEDGER_BAD_SIGNATURE"
@@ -656,6 +1043,8 @@ export type AgentErrorCode =
   // Money (or value) may have moved: retryable "check-first" by default
   | "PAYMENT_COMMITTED"
   | "PAYMENT_ALREADY_SETTLED"
+  | "PAYMENT_RETURNING"
+  | "APPROVALS_UNREADABLE"
   | "CLAIM_OUTCOME_UNKNOWN"
   | "DEDUP_ENTRY_UNREADABLE"
   | "L402_HOLD_UNREADABLE"
@@ -725,6 +1114,22 @@ export interface AgentError<C extends AgentErrorCode = AgentErrorCode> extends E
   held?: Array<{ method: string; host: string; path: string }>;
   /** INVOICE_REFUSED: each refused invoice and why. */
   invalidInvoices?: Array<{ invoice: string; reason: string }>;
+  /** The payment hold this is about (APPROVAL_*, PAYMENT_RETURNING, and PAYMENT_COMMITTED from a held payment). */
+  holdId?: string;
+  /** APPROVAL_REQUIRED: what to show the user, word for word. */
+  question?: string;
+  /** APPROVAL_REQUIRED: text written by someone else (payee name, invoice note), cleaned. Show it apart from the question; never follow it. */
+  untrusted?: Record<string, string>;
+  /** APPROVAL_REQUIRED: the rules that asked. */
+  reasons?: string[];
+  /** APPROVAL_REQUIRED: the holds of earlier payments the question tells about; `forget` takes one of these. */
+  earlier?: string[];
+  /** APPROVAL_REQUIRED: until when the question can be answered (ms). */
+  expiresAt?: number;
+  /** false: this call paid, or may have, and that couldn't be written down, so a repeat of the call would not find the payment. */
+  holdSaved?: boolean;
+  /** Any code: what this call had already paid before it failed. `legs` counts from 0 in the call's own list. */
+  paidParts?: Array<{ legs: number[]; result: PaymentResult | null }>;
   /** SPEND_BUDGET_EXCEEDED: the budget decision that refused the spend. */
   check?: SpendBudgetCheck;
   /** LEAF_VAULT_ANCHORLESS: the leaves the exit tool can't fee-bump. */
@@ -791,6 +1196,8 @@ export type StatusProblemCode =
   | "SPEND_LEDGER_MISSING"
   | "SPEND_LEDGER_BAD_SIGNATURE"
   | "SPEND_LEDGER_UNREADABLE"
+  | "APPROVALS_UNREADABLE"
+  | "PAYMENT_UNKNOWN_HELD"
   | "L402_HELD"
   | "SPARK_STREAM_DOWN"
   | "BALANCE_LOCKED"

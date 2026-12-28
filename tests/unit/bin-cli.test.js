@@ -37,9 +37,9 @@ describe("published CLI (plugin-path lifeline)", () => {
     await access(join(ROOT, "stub/sparkbtcbot/cli.js"));
   });
 
-  it("dispatcher covers the five ceremonies plus viewer, limits and rotate", () => {
+  it("dispatcher covers the five ceremonies plus viewer, limits, rotate and the answers to held payments", () => {
     expect(Object.keys(COMMANDS).sort()).toEqual(
-      ["leaf-vault", "limits", "reset-ledger", "reveal-mnemonic", "rotate", "set-policy", "setup", "viewer"],
+      ["approvals", "approve", "decline", "forget", "leaf-vault", "limits", "reset-ledger", "reveal-mnemonic", "rotate", "set-policy", "setup", "viewer"],
     );
   });
 

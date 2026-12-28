@@ -189,7 +189,7 @@ Rules for the id:
 - One id, one payment. Don't pass a `transferId` on a first attempt: a caller's id turns off the SDK's own automatic resend, so more sends end unknown.
 - `resolveSendOutcome` answers only for this wallet's sends. After `sparkbtcbot rotate`, check a pre-rotation payment with `sparkbtcbot rotate --check-old`, and don't act on a `notSent` the new wallet reports for it.
 
-`agent.fulfillInvoice([{ invoice, transferId }])` takes one per sats invoice; each failed invoice comes back in `err.failed[]` with its `outcome` and `transferId`. Withdrawals and token sends have no transfer id: for those, `PAYMENT_COMMITTED` still means checking `getTransfers()` / `getTokenTransactions()`. Needs spark-sdk 0.16 or later (`SDK_UNSUPPORTED` otherwise: 0.15 would silently ignore the id).
+`agent.fulfillInvoice([{ invoice, transferId }])` takes one per sats invoice; each failed invoice comes back in `err.failed[]` with its `outcome` and `transferId`. Withdrawals and token sends have no transfer id: after `PAYMENT_COMMITTED`, make the same call again, which looks in the history first, or check `getTransfers()` / `getTokenTransactions()` yourself. Needs spark-sdk 0.16 or later (`SDK_UNSUPPORTED` otherwise: 0.15 would silently ignore the id).
 
 > **⚠️ Pass sats amounts to the raw SDK as a `Number`, not a `BigInt`.** The SDK validates every amount with `Number.isSafeInteger()`, which returns **`false` for all BigInts** — so `amountSats: 8258n` throws a misleading `"Sats amount must be less than 2^53"` even for tiny values, while `amountSats: 8258` works. This bites because `getBalance()` returns balances as **`bigint`**, so it's natural to pass one straight back into `transfer`/`withdraw`. Convert first: `amountSats: Number(balance.available)` (real sats are always < 2^53, so the cast is lossless). The `SparkAgent` wrapper handles this for you — its amount methods accept number *or* bigint and normalize — but the raw SDK does not.
 
@@ -255,7 +255,7 @@ const result = await wallet.withdraw({
 });
 ```
 
-Binding `feeQuoteId` + `feeAmountSats` pins the executed exit to the previewed fee instead of letting it be re-priced at broadcast (the older `feeQuote` object param does the same but is deprecated). The `SparkAgent` wrapper does this for you.
+Binding `feeQuoteId` + `feeAmountSats` pins the executed exit to the previewed fee: before anything is signed, the SDK checks that the payee gets at least the amount minus that fee (the older `feeQuote` object param does the same but is deprecated). The `SparkAgent` wrapper does this for you, and when the user's limits say to ask, its question shows the fee and the most it may become; a higher one asks again. A withdrawal has no id to retry under: after `PAYMENT_COMMITTED`, make the same `agent.withdraw` call again. It looks in the history and never sends a second one by itself.
 
 ### Fee structure (why size matters)
 

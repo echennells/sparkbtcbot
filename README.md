@@ -38,6 +38,7 @@ Spark is a Bitcoin Layer 2 that lets you send and receive Bitcoin instantly with
 - **Message Signing** — Prove identity via cryptographic signatures
 - **L402 Paywalls** — Pay-per-request APIs via Lightning. Preview costs, pay invoices, cache tokens.
 - **Merchant Purchases** — Buy real-world goods and services (gift cards via [Bitrefill](https://www.bitrefill.com), eSIMs/VPNs/burner numbers via [nadanada](https://nadanada.me), 10,500+ brands including flights and hotels via [Cryptorefills](https://www.cryptorefills.com)) over Lightning, governed by a shared payment policy: invoice-vs-quote verification, amount ceilings, confirm-before-buy, PII consent, bearer-secret handling. Live-validated with real purchases at all three.
+- **Spending Limits and Asking First** — Told in chat, kept in a file: a daily budget, a cap per payment, allowed operations and recipients, token rules, and "check with me above $10" or "before you pay anyone new". A payment that has to ask stops with a question showing the amount, the recipient and the most it can cost; the user's yes counts for that one payment. It stops mistakes and loops, not a hijacked agent: the agent holds the key
 - **First Spend** — The path for someone who doesn't know Bitcoin: a fiat-denominated Lightning invoice their friend can pay (live rate from two cross-checked sources), then a country-aware gift card sized under the balance with fees counted (`references/first-spend.md`)
 - **Wallet Privacy** — Spark wallets are publicly readable by default (balance + full history by address); setup and every boot enable the per-wallet privacy setting (`SPARK_PRIVACY=off` opts out; token balances stay public)
 - **Unilateral-Exit Backup** — Auto-maintained `spark.unilateral-exit-bundle.v1` recovery bundle, consumed by Blink's [spark-unilateral-exit](https://github.com/blinkbitcoin/spark-unilateral-exit) tool if the operators ever go dark. Verify with `npm run leaf-vault -- verify`.
@@ -113,6 +114,9 @@ npm exec --no -- sparkbtcbot setup                # one-time wallet bootstrap
 npm exec --no -- sparkbtcbot reveal-mnemonic      # user-run seed backup (refuses non-interactive)
 npm exec --no -- sparkbtcbot leaf-vault verify
 npm exec --no -- sparkbtcbot viewer grant <pubkey> # one read-only key for a private wallet (asks y/N; spark-sdk ≥0.12)
+npm exec --no -- sparkbtcbot limits set --daily-budget 20000 --ask-above 5000   # the user's limits
+npm exec --no -- sparkbtcbot limits known         # who --ask-new-recipients no longer asks about
+npm exec --no -- sparkbtcbot approvals            # payments waiting for an answer or a result
 npm exec --no -- sparkbtcbot help                 # full subcommand list
 ```
 
@@ -223,7 +227,7 @@ This software is provided **as is, without warranty of any kind**, express or im
 
 - **It moves real money, irreversibly.** Bitcoin transactions cannot be reversed, cancelled, or charged back. A wrong address, a lost passphrase, or a compromised host means the funds are gone, and no one — including the author — can recover them.
 - **No custody, no access, no recourse.** The author never holds your keys, seed, passphrase, or funds, runs no service on your behalf, and has no ability to freeze, refund, or reverse anything. This is a client-side library, not a financial service, an exchange, or a money transmitter.
-- **The guardrails are best-effort, not security boundaries.** Spending limits, `SPARK_DAILY_BUDGET_SATS`, the recipient allowlist, invoice-vs-quote verification, and the TTY refusal in `reveal-mnemonic` lower the odds of a bad outcome. They do not enforce anything against a determined attacker or a confused agent — LLMs are non-deterministic and can be prompt-injected, and any process holding the decrypted seed has full spending authority.
+- **The guardrails are best-effort, not security boundaries.** Spending limits, asking before a payment, `SPARK_DAILY_BUDGET_SATS`, the recipient allowlist, invoice-vs-quote verification, and the TTY refusal in `reveal-mnemonic` lower the odds of a bad outcome. They do not enforce anything against a determined attacker or a confused agent — LLMs are non-deterministic and can be prompt-injected, and any process holding the decrypted seed has full spending authority.
 - **Third parties are outside our control.** The Spark protocol and its Signing Operators, the SSP, the Lightning Network, and merchants such as Bitrefill, nadanada, and Cryptorefills each carry their own risk of downtime, censorship, fee changes, loss, or shutdown. Integration here is not endorsement, and no ongoing diligence is performed on any of them.
 - **Nothing here is financial, investment, tax, or legal advice.** Whether running an autonomous Bitcoin wallet is lawful where you are — and how what it does gets reported and taxed — is yours to determine.
 - **Pre-1.0.** APIs, file formats, and defaults change between releases. Pin a version.

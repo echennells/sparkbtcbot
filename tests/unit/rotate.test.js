@@ -17,6 +17,8 @@ import { saveEncryptedMnemonic, loadSeedPayload, deriveLedgerHmacKey } from "../
 import { initSignedLedger, createSpendLedger } from "../../lib/spend-ledger.js";
 import { writeLimits } from "../../lib/spending-limits.js";
 import { createL402HoldStore } from "../../lib/l402-holds.js";
+import { createPaymentHolds } from "../../lib/payment-holds.js";
+import { TEST_IDENTITY_PUBKEY } from "../helpers/spark-address.js";
 import { SparkWallet } from "@buildonspark/spark-sdk";
 import { runRotate, runResume, runCheckOld, defaultDeps } from "../../skills/sparkbtcbot/scripts/rotate.js";
 
@@ -162,6 +164,78 @@ describe("sparkbtcbot rotate", () => {
     await createL402HoldStore().put("GET https://api.example/x", { method: "GET", host: "api.example", path: "/x", state: "held", invoice: "lnbc1", macaroon: "m" });
     await expect(runRotate(opts(net, { execute: true }))).rejects.toThrow(/1 unfinished L402 purchase\(s\).*forgetL402 on the user's say-so.*Nothing changed/);
     expect(await retiredDirs()).toEqual([]);
+  });
+
+  // Holds made by the store itself.
+  let made = 0;
+  const pay = (reasons, send) => createPaymentHolds().pay({
+    draft: { network: "REGTEST", payer: TEST_IDENTITY_PUBKEY, op: "spark_transfer", legs: [{ asset: "sats", amount: 700 + made, to: { kind: "spark", id: TEST_IDENTITY_PUBKEY } }] },
+    gate: () => ({ max: { feeSats: "0" }, reasons }), rail: { check: async () => ({ state: "none" }), send },
+  }).catch((e) => e);
+  const lost = async () => { throw new Error("socket hang up"); };
+  async function hold(state) {
+    made++;
+    const { holdId } = await pay(state === "unsettled" ? [] : ["new_recipient"], lost);
+    if (state === "approved") await createPaymentHolds().approve(holdId, { userSaid: "yes" });
+    return { id: holdId };
+  }
+  // An approved payment whose send hangs until end().
+  async function sendingNow() {
+    await hold("approved");
+    let end;
+    let call;
+    await new Promise((begun) => { call = pay(["new_recipient"], () => new Promise((_, no) => { end = () => no(new Error("socket hang up")); begun(); })); });
+    return { call, end: () => end() };
+  }
+  const leave = { execute: true, leaveUnsettled: true, userSaid: "rotate anyway, the words leaked" };
+
+  it("refuses while a payment is unsettled, and names it; nothing is written", async () => {
+    const net = fakeNet();
+    await walletOnDisk(net, { sats: 5_000n });
+    const { id } = await hold("unsettled");
+    for (const execute of [false, true]) {
+      const err = await runRotate(opts(net, { execute })).catch((e) => e);
+      expect(err.message).toMatch(/1 payment\(s\) of this wallet aren't settled.*Nothing changed/s);
+      expect(err.message).toContain(id);
+      expect(err.message).toMatch(/--leave-unsettled --user-said/);
+    }
+    expect(net.deps.generateWallet).not.toHaveBeenCalled();
+    expect(await retiredDirs()).toEqual([]);
+  });
+
+  it("--leave-unsettled rotates on the user's words, lists what it leaves, and keeps those records", async () => {
+    const net = fakeNet();
+    await walletOnDisk(net, { sats: 5_000n });
+    const { id } = await hold("unsettled");
+    await createL402HoldStore().put("GET https://api.example/x", { method: "GET", host: "api.example", path: "/x", state: "held", invoice: "lnbc1", macaroon: "m" });
+    expect(await runRotate(opts(net, leave))).toBe(0);
+    expect(report()).toMatch(new RegExp(`Not settled, and left that way:\n  payment ${id}, may have gone through: Send 7\\d\\d sats`));
+    expect(report()).toContain("L402 purchase GET api.example/x, held");
+    expect(await createPaymentHolds().get(id)).toMatchObject({ state: "unsettled" });
+    expect(await createL402HoldStore().list()).toHaveLength(1);
+    const [retired] = await retiredDirs();
+    expect(JSON.parse(await readFile(join(retired, "manifest.json"), "utf8")).leftUnsettled).toEqual({ userSaid: leave.userSaid, holds: [id], l402: 1 });
+  });
+
+  it("--leave-unsettled still waits for a send that is running, and gives up without changing anything", async () => {
+    const net = fakeNet();
+    await walletOnDisk(net, { sats: 5_000n });
+    const { call, end } = await sendingNow();
+    await expect(runRotate(opts(net, { ...leave, sendWaitMs: 5 }))).rejects.toThrow(/still being sent.*Nothing changed/s);
+    expect(net.deps.generateWallet).not.toHaveBeenCalled();
+    end();
+    await call;
+    expect(await runRotate(opts(net, { ...leave, sendWaitMs: 5 }))).toBe(0);
+  });
+
+  it("closes open questions and unused yeses: they are about the wallet being retired", async () => {
+    const net = fakeNet();
+    await walletOnDisk(net, { sats: 5_000n });
+    const ids = [(await hold("pending")).id, (await hold("approved")).id];
+    expect(await runRotate(opts(net))).toBe(0); // a dry run closes nothing
+    expect(await createPaymentHolds().list({ state: "closed" })).toEqual([]);
+    expect(await runRotate(opts(net, { execute: true }))).toBe(0);
+    for (const id of ids) expect(await createPaymentHolds().get(id)).toMatchObject({ state: "closed", why: "superseded" });
   });
 
   it("an interrupted sweep leaves both seeds on disk, and --resume finishes it", async () => {
@@ -606,7 +680,8 @@ describe("rotate's argument gate", () => {
     .then((r) => ({ code: 0, ...r }), (e) => ({ code: e.code, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }));
 
   it("refuses unknown or conflicting flags with usage (exit 2), and --help changes nothing", async () => {
-    for (const args of [["--bogus"], ["--sweep"], ["--execute", "--resume"], ["--execute", "--execute"]]) {
+    for (const args of [["--bogus"], ["--sweep"], ["--execute", "--resume"], ["--execute", "--execute"],
+      ["--execute", "--leave-unsettled"], ["--leave-unsettled", "--user-said", "yes"], ["--execute", "--user-said", "yes"], ["--execute", "--leave-unsettled", "--user-said", " "]]) {
       const r = await run(...args);
       expect(r.code, args.join(" ")).toBe(2);
       expect(r.stderr).toMatch(/Usage: sparkbtcbot rotate/);

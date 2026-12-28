@@ -43,6 +43,8 @@ const CHECK_FIRST_CODES = [
   "TRANSFER_ID_CONFLICT",
   "LIGHTNING_PAYMENT_FAILED",
   "PREIMAGE_MISMATCH",
+  "PAYMENT_RETURNING",
+  "APPROVALS_UNREADABLE",
 ];
 
 // Public API since before the contract: these names never change.
@@ -112,7 +114,7 @@ afterEach(() => {
 const mkAgent = (overrides = {}) =>
   new SparkAgent({
     getSparkAddress: async () => "sp1from",
-    getIdentityPublicKey: async () => "02ab",
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     getLightningSendFeeEstimate: async () => 5,
     payLightningInvoice: async () => ({ id: "pay-1" }),
     ...overrides,

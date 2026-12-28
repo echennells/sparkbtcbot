@@ -36,6 +36,7 @@ afterEach(() => {
 // A new process: its own SparkAgent and wallet, the same disk.
 const processWith = (pay = async () => DONE) => {
   const wallet = {
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     getSparkAddress: async () => "sp1from",
     getLightningSendFeeEstimate: async () => 5,
     payLightningInvoice: vi.fn(pay),

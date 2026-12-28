@@ -15,7 +15,7 @@ afterEach(() => { if (orig === undefined) delete process.env.SPARK_LEAF_VAULT; e
 
 const noSend = () => { throw new Error("a dry run must not reach the SDK send"); };
 const agentOn = (network) =>
-  new SparkAgent({ getSparkAddress: async () => testSparkAddress(network), transfer: noSend, transferTokens: noSend }, network);
+  new SparkAgent({ getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => testSparkAddress(network), transfer: noSend, transferTokens: noSend }, network);
 
 describe("transfer({ dryRun }) checks the recipient like the send does", () => {
   it("previews a valid address for the wallet's network", async () => {
@@ -72,10 +72,10 @@ describe("withdraw with no SSP record", () => {
     const wallet = {
       getWithdrawalFeeQuote: async () => ({ id: "q1", userFeeMedium: { originalValue: 100 }, l1BroadcastFeeMedium: { originalValue: 0 } }),
       withdraw: async () => null,
-      getSparkAddress: async () => testSparkAddress("MAINNET"),
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => testSparkAddress("MAINNET"),
     };
     const agent = new SparkAgent(wallet, "MAINNET");
-    const err = await agent.withdraw({ to: "bc1qexampledestination", amount: 100000 }).catch((e) => e);
+    const err = await agent.withdraw({ to: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", amount: 100000 }).catch((e) => e);
     expect(err).toBeInstanceOf(Error);
     expect(err.message).toMatch(/exit was sent.*Do NOT retry/);
     expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", settled: null, op: "l1_withdraw", paid: true });

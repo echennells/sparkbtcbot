@@ -26,6 +26,7 @@ const mk = () => {
   process.env.SPARK_LEAF_VAULT = "off";
   const wallet = {
     getSparkAddress: async () => "sp1from",
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     getLightningSendFeeEstimate: async () => 5,
     payLightningInvoice: vi.fn(async () => DONE),
     getLightningSendRequest: async () => DONE,

@@ -36,7 +36,7 @@ describe("sandboxEnv: what a test run takes from the machine", () => {
   });
 
   it("puts HOME and every ~/.spark path inside the throwaway directory", () => {
-    const paths = ["HOME", "USERPROFILE", "SPARK_SEED_PATH", "SPARK_SPEND_LEDGER_PATH", "SPARK_LIMITS_PATH", "SPARK_LN_DEDUP_PATH", "SPARK_L402_HOLDS_PATH", "SPARK_LEAF_VAULT_PATH", "DOTENV_CONFIG_PATH"];
+    const paths = ["HOME", "USERPROFILE", "SPARK_SEED_PATH", "SPARK_SPEND_LEDGER_PATH", "SPARK_LIMITS_PATH", "SPARK_LN_DEDUP_PATH", "SPARK_L402_HOLDS_PATH", "SPARK_APPROVALS_PATH", "SPARK_LEAF_VAULT_PATH", "DOTENV_CONFIG_PATH"];
     for (const k of paths) expect(inside(after[k], "/tmp/sb"), `${k}=${after[k]}`).toBe(true);
     // Every path variable the library reads is one of those: a new one must be added to the sandbox.
     const known = new Set(paths);
@@ -67,8 +67,9 @@ describe("this run is sandboxed", () => {
     const { DEFAULT_TRANSFER_IDS_DIR } = await import("../../lib/transfer-ids.js");
     const { DEFAULT_ALLOWLIST_PATH } = await import("../../lib/recipients-allowlist.js");
     const { DEFAULT_L402_HOLDS_DIR } = await import("../../lib/l402-holds.js");
+    const { DEFAULT_APPROVALS_DIR } = await import("../../lib/payment-holds.js");
     const { defaultVaultPath } = await import("../../skills/sparkbtcbot/scripts/leaf-vault.js");
-    for (const p of [DEFAULT_SPEND_LEDGER_PATH, DEFAULT_SEED_PATH, DEFAULT_LIMITS_PATH, DEFAULT_TRANSFER_IDS_DIR, DEFAULT_ALLOWLIST_PATH, DEFAULT_L402_HOLDS_DIR, defaultVaultPath()]) {
+    for (const p of [DEFAULT_SPEND_LEDGER_PATH, DEFAULT_SEED_PATH, DEFAULT_LIMITS_PATH, DEFAULT_TRANSFER_IDS_DIR, DEFAULT_ALLOWLIST_PATH, DEFAULT_L402_HOLDS_DIR, DEFAULT_APPROVALS_DIR, defaultVaultPath()]) {
       expect(inside(p, home), p).toBe(true);
     }
   });

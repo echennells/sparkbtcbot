@@ -51,6 +51,7 @@ export function sandboxEnv({ env, dotenvText = null, dir }) {
     SPARK_LIMITS_PATH: join(spark, "limits.json"),
     SPARK_LN_DEDUP_PATH: join(spark, "ln-dedup"),
     SPARK_L402_HOLDS_PATH: join(spark, "l402-holds"),
+    SPARK_APPROVALS_PATH: join(spark, "approvals"),
     SPARK_LEAF_VAULT_PATH: join(spark, "leaf-vault", "current.json"),
     DOTENV_CONFIG_PATH: join(dir, "empty.env"),
     DOTENV_CONFIG_QUIET: "true",

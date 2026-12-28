@@ -64,7 +64,7 @@ describeFunded("withdraw to a silent payment address (REGTEST)", () => {
   it("refuses a mainnet silent payment address before any leaf moves", async () => {
     const mainnet = createSilentPaymentReceiver("MAINNET").address;
     expect(mainnet.startsWith("sp1q")).toBe(true);
-    await expect(agent.withdraw({ to: mainnet, amount: AMOUNT, maxFeePct: MAX_FEE_PCT })).rejects.toThrow(/different network/i);
+    await expect(agent.withdraw({ to: mainnet, amount: AMOUNT, maxFeePct: MAX_FEE_PCT })).rejects.toMatchObject({ code: "RECIPIENT_INVALID", message: expect.stringMatching(/is not a REGTEST Bitcoin address\. Nothing was sent/) });
     expect(await waitForSettled(wallet, BigInt(FUNDING), { timeoutMs: 10_000 })).toEqual({ available: BigInt(FUNDING), incoming: 0n });
   }, 60_000);
 

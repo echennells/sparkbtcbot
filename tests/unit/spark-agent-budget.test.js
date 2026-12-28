@@ -12,6 +12,7 @@ import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
 import { testSparkAddress } from "../helpers/spark-address.js";
 import { freshInvoice } from "../helpers/bolt11.js";
 
+const TO = testSparkAddress("MAINNET");
 let dir;
 const ENV_KEYS = ["SPARK_LEAF_VAULT", "SPARK_DAILY_BUDGET_SATS", "SPARK_SPEND_LEDGER_PATH"];
 const saved = {};
@@ -35,6 +36,7 @@ const mkWallet = () => {
   return {
     calls,
     getSparkAddress: async () => "sp1from",
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     transfer: async () => { calls.transfers++; return { id: `t${calls.transfers}` }; },
     getLightningSendFeeEstimate: async () => 5,
     payLightningInvoice: async () => { calls.pays++; return { id: `p${calls.pays}` }; },
@@ -49,9 +51,9 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
   it("stops a transfer loop at the budget — the drain per-call caps can't see", async () => {
     const wallet = mkWallet();
     const agent = new SparkAgent(wallet, "MAINNET");
-    await agent.transfer({ to: "sp1x", amount: 400 });
-    await agent.transfer({ to: "sp1x", amount: 400 });
-    await expect(agent.transfer({ to: "sp1x", amount: 400 }))
+    await agent.transfer({ to: TO, amount: 400 });
+    await agent.transfer({ to: TO, amount: 400 });
+    await expect(agent.transfer({ to: TO, amount: 400 }))
       .rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
     expect(wallet.calls.transfers).toBe(2); // third send never reached the SDK
   });
@@ -67,9 +69,9 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
     process.env.SPARK_DAILY_BUDGET_SATS = "2500";
     const agent2 = new SparkAgent(wallet, "MAINNET");
     await agent2.payLightningInvoice(INVOICE_2000_SATS, { maxAmountSats: 2000 }); // counts 2,000 + the 5-sat fee estimate
-    await expect(agent2.transfer({ to: "sp1x", amount: 496 }))
+    await expect(agent2.transfer({ to: TO, amount: 496 }))
       .rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
-    await agent2.transfer({ to: "sp1x", amount: 495 }); // the remainder fits
+    await agent2.transfer({ to: TO, amount: 495 }); // the remainder fits
   });
 
   // GATE-8 (review 2026-11-09): cleanup() landing while the spend was being
@@ -83,7 +85,7 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
       wallet.transfer = vi.fn(async () => ({ id: "t1" }));
       wallet.cleanup = async () => {};
       const agent = new SparkAgent(wallet, "MAINNET");
-      const p = agent.transfer({ to: "sp1x", amount: 700 }).catch((e) => e);
+      const p = agent.transfer({ to: TO, amount: 700 }).catch((e) => e);
       for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
       await agent.cleanup();
       const r = await p;
@@ -113,10 +115,10 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
     process.env.SPARK_DAILY_BUDGET_SATS = "1000";
     const wallet = mkWallet();
     const agent = new SparkAgent(wallet, "MAINNET");
-    await agent.transfer({ to: "sp1x", amount: 1000 });
+    await agent.transfer({ to: TO, amount: 1000 });
     wallet.getLightningSendFeeEstimate = vi.fn(async () => 5);
     wallet.getWithdrawalFeeQuote = vi.fn(async () => { throw new Error("no quote expected"); });
-    await expect(agent.transfer({ to: "sp1x", amount: 600, dryRun: true })).rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
+    await expect(agent.transfer({ to: TO, amount: 600, dryRun: true })).rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
     await expect(agent.payLightningInvoice(INVOICE_2000_SATS, { maxAmountSats: 2000, dryRun: true })).rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
     await expect(agent.withdraw({ to: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", amount: 30000, dryRun: true })).rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
     expect(wallet.getLightningSendFeeEstimate).not.toHaveBeenCalled();
@@ -130,21 +132,21 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
     };
     const agent = new SparkAgent(wallet, "MAINNET");
     // rethrown as is — the SDK's own error, not a payment-committed one
-    await expect(agent.transfer({ to: "sp1x", amount: 900 })).rejects.toMatchObject({ name: "SparkValidationError" });
+    await expect(agent.transfer({ to: TO, amount: 900 })).rejects.toMatchObject({ name: "SparkValidationError" });
     // full budget still available
     const ok = new SparkAgent(mkWallet(), "MAINNET");
-    await ok.transfer({ to: "sp1x", amount: 1000 });
+    await ok.transfer({ to: TO, amount: 1000 });
   });
 
   it("keeps the spend when the outcome is unknown — the money may have left", async () => {
     const wallet = mkWallet();
     wallet.transfer = async () => { throw new Error("operator offline"); };
     const agent = new SparkAgent(wallet, "MAINNET");
-    await expect(agent.transfer({ to: "sp1x", amount: 900 })).rejects.toMatchObject({
+    await expect(agent.transfer({ to: TO, amount: 900 })).rejects.toMatchObject({
       code: "PAYMENT_COMMITTED", settled: null, cause: expect.objectContaining({ message: "operator offline" }),
     });
     expect(await agent.spendStatus()).toMatchObject({ spentSats: 900, remainingSats: 100 });
-    await expect(new SparkAgent(mkWallet(), "MAINNET").transfer({ to: "sp1x", amount: 101 }))
+    await expect(new SparkAgent(mkWallet(), "MAINNET").transfer({ to: TO, amount: 101 }))
       .rejects.toMatchObject({ code: "SPEND_BUDGET_EXCEEDED" });
   });
 
@@ -158,7 +160,7 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
 
   it("spendStatus reports the window; { disabled: true } without a budget", async () => {
     const agent = new SparkAgent(mkWallet(), "MAINNET");
-    await agent.transfer({ to: "sp1x", amount: 250 });
+    await agent.transfer({ to: TO, amount: 250 });
     expect(await agent.spendStatus()).toMatchObject({ spentSats: 250, budgetSats: 1000, remainingSats: 750 });
     delete process.env.SPARK_DAILY_BUDGET_SATS;
     const unbudgeted = new SparkAgent(mkWallet(), "MAINNET");
@@ -169,7 +171,7 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
     delete process.env.SPARK_DAILY_BUDGET_SATS;
     const wallet = mkWallet();
     const agent = new SparkAgent(wallet, "MAINNET");
-    await agent.transfer({ to: "sp1x", amount: 10 ** 9 });
+    await agent.transfer({ to: TO, amount: 10 ** 9 });
     await expect(readFile(join(dir, "ledger.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -191,7 +193,7 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
     const agent = new SparkAgent(wallet, "MAINNET");
     // Fire five 300-sat transfers at once: 3 fit (900), the rest must be refused.
     const results = await Promise.allSettled(
-      Array.from({ length: 5 }, () => agent.transfer({ to: "sp1x", amount: 300 })),
+      Array.from({ length: 5 }, () => agent.transfer({ to: TO, amount: 300 })),
     );
     const ok = results.filter((r) => r.status === "fulfilled").length;
     const blocked = results.filter(
@@ -223,7 +225,7 @@ describe("SparkAgent spend budget (SPARK_DAILY_BUDGET_SATS)", () => {
     const agent = new SparkAgent(wallet, "MAINNET");
     for (let round = 0; round < 5; round++) {
       await Promise.allSettled(
-        Array.from({ length: 20 }, (_, i) => agent.transfer({ to: "sp1x", amount: i % 2 ? 7 : 1000 })),
+        Array.from({ length: 20 }, (_, i) => agent.transfer({ to: TO, amount: i % 2 ? 7 : 1000 })),
       );
     }
     expect(wallet.calls.transfers).toBe(50);

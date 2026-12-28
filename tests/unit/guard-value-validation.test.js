@@ -8,6 +8,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
 import { freshInvoice } from "../helpers/bolt11.js";
+import { testSparkAddress } from "../helpers/spark-address.js";
 
 // A decodable invoice: the option checks come after the invoice is read.
 const INVOICE = freshInvoice("lnbc20u1p3y0x3hpp5743k2g0fsqqxj7n8qzuhns5gmkk4djeejk3wkp64ppevgekvc0jsdqcve5kzar2v9nr5gpqd4hkuetesp5ez2g297jduwc20t6lmqlsg3man0vf2jfd8ar9fh8fhn2g8yttfkqxqy9gcqcqzys9qrsgqrzjqtx3k77yrrav9hye7zar2rtqlfkytl094dsp0ms5majzth6gt7ca6uhdkxl983uywgqqqqlgqqqvx5qqjqrzjqd98kxkpyw0l9tyy8r8q57k7zpy9zjmh6sez752wj6gcumqnj3yxzhdsmg6qq56utgqqqqqqqqqqqeqqjq7jd56882gtxhrjm03c93aacyfy306m4fq0tskf83c0nmet8zc2lxyyg3saz8x6vwcp26xnrlagf9semau3qm2glysp7sv95693fphvsp54l567");
@@ -124,16 +125,18 @@ describe("batchTransferTokens fails closed on unreadable receiver", () => {
 
   it("still accepts well-formed entries (receiverSparkAddress and the `to` alias)", async () => {
     let sent = null;
-    const w = { batchTransferTokens: async (t) => { sent = t; return ["tx"]; } };
+    const ME = "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248";
+    const [A, B] = [testSparkAddress("MAINNET"), testSparkAddress("MAINNET", ME)];
+    const w = { getIdentityPublicKey: async () => ME, batchTransferTokens: async (t) => { sent = t; return ["tx"]; } };
     const agent = mkAgent(w);
     const token = "btkn1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqst3p42v";
     await agent.batchTransferTokens([
-      { tokenIdentifier: token, tokenAmount: 50n, receiverSparkAddress: "sp1a" },
-      { tokenIdentifier: token, tokenAmount: 50n, to: "sp1b" },
+      { tokenIdentifier: token, tokenAmount: 50n, receiverSparkAddress: A },
+      { tokenIdentifier: token, tokenAmount: 50n, to: B },
     ]);
     expect(sent).toHaveLength(2);
     // The `to` alias reaches the SDK as receiverSparkAddress (it used to be
     // checked against the allowlist, then forwarded raw — the SDK never saw it).
-    expect(sent[1]).toEqual({ tokenIdentifier: token, tokenAmount: 50n, receiverSparkAddress: "sp1b" });
+    expect(sent[1]).toEqual({ tokenIdentifier: token, tokenAmount: 50n, receiverSparkAddress: B });
   });
 });

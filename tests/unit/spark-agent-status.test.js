@@ -59,6 +59,7 @@ const at = (ms) => vi.setSystemTime(T0 + ms);
 
 const mkWallet = (over = {}) => ({
   getSparkAddress: vi.fn(async () => ADDRESS),
+  getIdentityPublicKey: vi.fn(async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248"),
   getBalance: vi.fn(async () => sats(1000n)),
   getWalletSettings: vi.fn(async () => ({ ownerIdentityPublicKey: "02ab", privateEnabled: true })),
   setPrivacyEnabled: vi.fn(async (enabled) => ({ ownerIdentityPublicKey: "02ab", privateEnabled: enabled })),
@@ -103,6 +104,7 @@ describe("status(): a healthy agent", () => {
       backup: { state: "ok", ageMinutes: 0, lastError: null },
       budget: { state: "none", sealed: false, budgetSats: null, spentSats: null, remainingSats: null, windowHours: null, nextReleaseAt: null },
       limits: { state: "none" },
+      approvals: { mode: "chat", enforcement: "asks", open: 0 },
       l402: { held: [] },
       connections: { spark: "connected", lightning: "unchecked" },
     });
@@ -672,8 +674,8 @@ describe("status(): order, nextStep, and never throwing for what it finds", () =
   it("every problem it can report is in STATUS_PROBLEMS; exactly three block", () => {
     expect(Object.entries(STATUS_PROBLEMS).filter(([, p]) => p.blocking).map(([c]) => c)).toEqual(["AGENT_CLOSED", "SPARK_UNREACHABLE", "NETWORK_MISMATCH"]);
     expect(Object.keys(STATUS_PROBLEMS).sort()).toEqual([
-      "AGENT_CLOSED", "BACKUP_BROKEN", "BACKUP_STALE", "BALANCE_LOCKED", "BUDGET_EXHAUSTED", "INCOMING_UNCLAIMED",
-      "L402_HELD", "LIGHTNING_UNREACHABLE", "LIMITS_UNREADABLE", "NETWORK_MISMATCH", "PRIVACY_OFF", "PRIVACY_UNKNOWN", "SPARK_STREAM_DOWN", "SPARK_UNREACHABLE",
+      "AGENT_CLOSED", "APPROVALS_UNREADABLE", "BACKUP_BROKEN", "BACKUP_STALE", "BALANCE_LOCKED", "BUDGET_EXHAUSTED", "INCOMING_UNCLAIMED",
+      "L402_HELD", "LIGHTNING_UNREACHABLE", "LIMITS_UNREADABLE", "NETWORK_MISMATCH", "PAYMENT_UNKNOWN_HELD", "PRIVACY_OFF", "PRIVACY_UNKNOWN", "SPARK_STREAM_DOWN", "SPARK_UNREACHABLE",
       "SPEND_LEDGER_BAD_SIGNATURE", "SPEND_LEDGER_MISSING", "SPEND_LEDGER_UNREADABLE",
     ]);
   });

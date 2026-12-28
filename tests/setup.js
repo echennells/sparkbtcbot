@@ -30,10 +30,15 @@ writeFileSync(set.DOTENV_CONFIG_PATH, ""); // what `import "dotenv/config"` read
 // that need two agents to share holds construct both within one test.
 const freshL402Holds = () => { process.env.SPARK_L402_HOLDS_PATH = mkdtempSync(join(dir, "l402-holds-")); };
 freshL402Holds();
+// The same for the payment holds (lib/payment-holds.js): a payment one test
+// left in doubt would stop the next test's identical one.
+const freshApprovals = () => { process.env.SPARK_APPROVALS_PATH = join(mkdtempSync(join(dir, "approvals-")), "approvals"); };
+freshApprovals();
 // Standalone scripts (tests/helpers/*-scenarios.mjs) import this file too,
 // outside the vitest runner (with VITEST set when vitest spawned them), where
 // registering a hook throws.
 try {
   const { beforeEach } = await import("vitest");
   beforeEach(freshL402Holds);
+  beforeEach(freshApprovals);
 } catch { /* not inside the vitest runner */ }

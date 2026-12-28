@@ -52,7 +52,7 @@ const mkAgent = () => {
   process.env.SPARK_LEAF_VAULT = "off";
   const calls = { fulfill: null };
   const wallet = {
-    getSparkAddress: async () => "sp1from",
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1from",
     fulfillSparkInvoice: async (invoices) => { calls.fulfill = invoices; return { satsTransactionSuccess: [] }; },
   };
   return { agent: new SparkAgent(wallet, "MAINNET"), calls };
@@ -179,7 +179,7 @@ describe("fulfillInvoice reads the SDK's result", () => {
   const agentReturning = (result) => {
     process.env.SPARK_LEAF_VAULT = "off";
     const calls = { fulfill: 0 };
-    const wallet = { getSparkAddress: async () => "sp1from", fulfillSparkInvoice: async () => { calls.fulfill++; return result; } };
+    const wallet = { getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1from", fulfillSparkInvoice: async () => { calls.fulfill++; return result; } };
     return { agent: new SparkAgent(wallet, "MAINNET"), calls };
   };
   const empty = { satsTransactionSuccess: [], satsTransactionErrors: [], tokenTransactionSuccess: [], tokenTransactionErrors: [], invalidInvoices: [] };
@@ -246,7 +246,7 @@ describe("fulfillInvoice hands the SDK checked amounts, and a mixed batch never 
   const mk = (fulfill) => {
     process.env.SPARK_LEAF_VAULT = "off";
     const calls = [];
-    const wallet = { getSparkAddress: async () => "sp1from", fulfillSparkInvoice: async (x) => { calls.push(x); return fulfill(x); } };
+    const wallet = { getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1from", fulfillSparkInvoice: async (x) => { calls.push(x); return fulfill(x); } };
     return { agent: new SparkAgent(wallet, "MAINNET"), calls };
   };
   const empty = { satsTransactionSuccess: [], satsTransactionErrors: [], tokenTransactionSuccess: [], tokenTransactionErrors: [], invalidInvoices: [] };

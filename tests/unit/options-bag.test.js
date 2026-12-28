@@ -19,7 +19,7 @@ afterEach(() => {
 const mk = () => {
   process.env.SPARK_LEAF_VAULT = "off";
   const calls = [];
-  const wallet = new Proxy({}, { get: (_, name) => (name === "then" ? undefined : async () => { calls.push(String(name)); return name === "getSparkAddress" ? TO : {}; }) });
+  const wallet = new Proxy({}, { get: (_, name) => (name === "then" ? undefined : async () => { calls.push(String(name)); return name === "getSparkAddress" ? TO : name === "getIdentityPublicKey" ? "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248" : {}; }) });
   return { agent: new SparkAgent(wallet, "MAINNET"), calls };
 };
 

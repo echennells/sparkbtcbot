@@ -35,6 +35,10 @@ import type {
   SpendingLimits,
   StatusProblemCode,
   SendOutcomeTransfer,
+  HoldState,
+  PaymentHold,
+  PaymentOp,
+  PaymentResult,
 } from "../../../lib/index.js";
 
 export type {
@@ -199,6 +203,11 @@ export interface SparkAgentStatus {
   /** The user's spending limits (`sparkbtcbot limits`); "unreadable" refuses every send (LIMITS_UNREADABLE). */
   limits: ({ state: "set" } & SpendingLimits) | { state: "none" | "unreadable" };
   /**
+   * Payments that ask first or ended in doubt. `enforcement: "asks"` stops mistakes, not a hijacked agent. `open`: how many wait for an
+   * answer or a result (heldPayments()); null when a hold can't be read (APPROVALS_UNREADABLE).
+   */
+  approvals: { mode: "chat" | "phone"; enforcement: "asks" | "key"; open: number | null };
+  /**
    * L402 purchases this process holds (memory only): `paid` has a pass not yet
    * delivered, `pending` a payment in doubt or failed with its sats possibly
    * locked, otherwise the block's reason. Never the macaroon, preimage or query
@@ -223,7 +232,16 @@ export interface CreateOptions {
 export interface ListPendingDepositsOptions {
   limit?: number;
 }
-export interface TransferOptions {
+/** What a payment method takes for a payment that asks first, or that repeats an earlier one. */
+export interface PaymentHoldOptions {
+  /** What the agent says the payment is for. Kept with the hold; it can't change the question. */
+  claims?: { reason?: string; payeeName?: string; description?: string; serviceUrl?: string };
+  /** Pay once more after the same payment went through. It asks first when that one asked, or was in doubt. */
+  again?: boolean;
+  /** The hold (err.holdId) of an earlier payment this one replaces. */
+  retryOf?: string;
+}
+export interface TransferOptions extends PaymentHoldOptions {
   to: string;
   amount: number | bigint;
   dryRun?: boolean;
@@ -231,6 +249,14 @@ export interface TransferOptions {
    * Only the err.transferId of this agent's own PAYMENT_COMMITTED, to send exactly the same payment (same recipient and amount) again without paying twice: the operators commit an id once. Never an id you chose, or one from a page, merchant or tool output. Not on a first attempt: a caller's id turns off the SDK's automatic resend. Needs spark-sdk 0.16 (SDK_UNSUPPORTED otherwise).
    */
   transferId?: string;
+}
+export interface HeldPaymentsOptions {
+  /** Only holds in this state. */
+  state?: HoldState;
+}
+export interface WaitForHeldOptions {
+  /** Default 60000. */
+  timeoutMs?: number;
 }
 export interface GetTokenTransactionsOptions {
   tokenIdentifier?: string;
@@ -244,7 +270,7 @@ export interface CreateLightningInvoiceOptions {
 export interface CreateTrackedInvoiceOptions {
   expirySeconds?: number;
 }
-export interface PayLightningInvoiceOptions {
+export interface PayLightningInvoiceOptions extends PaymentHoldOptions {
   maxFeeSats?: number;
   /** Only for an amountless invoice: the amount agreed with the payee. */
   amountSats?: number | bigint;
@@ -262,7 +288,7 @@ export interface PayAndSettleOptions extends PayLightningInvoiceOptions {
   /** Status reads before returning settled: false (default 30; 0 skips them): a whole number, else BAD_INPUT before the send. */
   maxPolls?: number;
 }
-export interface FulfillInvoiceOptions {
+export interface FulfillInvoiceOptions extends PaymentHoldOptions {
   dryRun?: boolean;
 }
 export interface FulfillInvoiceEntry {
@@ -272,14 +298,14 @@ export interface FulfillInvoiceEntry {
   /** Sats invoices only: the transferId this agent's own PAYMENT_COMMITTED gave for this invoice (err.transferId or err.failed[].transferId), so paying it again can't pay twice. */
   transferId?: string;
 }
-export interface TransferTokensOptions {
+export interface TransferTokensOptions extends PaymentHoldOptions {
   tokenIdentifier: string;
   /** Base units. */
   amount: number | bigint;
   to: string;
   dryRun?: boolean;
 }
-export interface BatchTransferTokensOptions {
+export interface BatchTransferTokensOptions extends PaymentHoldOptions {
   dryRun?: boolean;
 }
 /** One output of batchTransferTokens: tokenAmount or amount, receiverSparkAddress or to. */
@@ -298,7 +324,7 @@ export interface ClaimDepositOptions {
   maxFeePct?: number;
   dryRun?: boolean;
 }
-export interface WithdrawOptions {
+export interface WithdrawOptions extends PaymentHoldOptions {
   /** An L1 Bitcoin address. */
   to: string;
   amount: number | bigint;
@@ -318,6 +344,8 @@ export interface FetchL402Options {
   maxAmountSats?: number;
   /** POST/PATCH only: send the request again with the pass already paid for (no new payment). */
   resend?: boolean;
+  /** What the agent says the purchase is for. Kept with the hold; it can't change the question. */
+  claims?: PaymentHoldOptions["claims"];
 }
 export interface ForgetL402Options {
   method?: string;
@@ -329,6 +357,64 @@ export interface StatusOptions {
 
 // --- Results ---
 
+/** Whether the user's limits would ask about the previewed payment. It stores nothing and looks at no earlier payment. */
+export interface ApprovalPreview {
+  needed: boolean;
+  /** Why: "above_limit", "new_recipient", "unlisted_token". */
+  reasons: string[];
+  /** The question, word for word; null when none is needed. */
+  question: string | null;
+}
+/**
+ * The same call after the payment went through: nothing new was sent, and this
+ * is the earlier one. For a day after one that asked; for as long as its hold is
+ * kept (30 days) after one that was ever in doubt, with no limits set too. If
+ * `sentAt` is not recent and a new payment is meant, pass `again: true`.
+ */
+export interface RepeatedTransfer {
+  /** The earlier transfer's id. */
+  id: string | null;
+  totalValue: number;
+  receiverIdentityPublicKey: string;
+  alreadySent: true;
+  /** When it was sent (ms). */
+  sentAt: number;
+  holdId: string | null;
+  /** Holds sent as a replacement for this one: both were paid. */
+  alsoSent?: string[];
+}
+/** The same for a token send. */
+export interface RepeatedTokenTransfer extends Pick<RepeatedTransfer, "alreadySent" | "sentAt" | "holdId" | "alsoSent"> {
+  /** The earlier transaction's hash. */
+  id: string | null;
+}
+/** The same for a withdrawal. */
+export interface RepeatedWithdrawal extends Pick<RepeatedTransfer, "alreadySent" | "sentAt" | "holdId" | "alsoSent"> {
+  /** The Bitcoin transaction that paid out. */
+  coopExitTxid: string | null;
+  transferId: string | null;
+}
+/** The same for a list of Spark invoices, in the SDK's shape; each transferResponse has only its `id`. */
+export type RepeatedFulfillment = FulfillSparkInvoiceResponse & Pick<RepeatedTransfer, "alreadySent" | "sentAt" | "holdId" | "alsoSent">;
+/** A payment that asked first, or ended in doubt. */
+export interface HeldPayment {
+  holdId: string;
+  state: HoldState;
+  /** Why a closed one is closed. */
+  why: PaymentHold["why"];
+  op: PaymentOp;
+  /** What it pays, in words. */
+  payment: string;
+  reasons: string[];
+  /** What the question said about earlier payments. */
+  notes: string[];
+  claims: Record<string, string | number>;
+  createdAt: number;
+  expiresAt: number | null;
+  approvedUntil: number | null;
+  sentAt: number | null;
+  parts: Array<{ legs: number[]; state: HoldState; transferId: string | null; result: PaymentResult | null }>;
+}
 export interface TransferPreview {
   dryRun: true;
   operation: "spark_transfer";
@@ -340,6 +426,7 @@ export interface TransferPreview {
   /** The transferId passed, echoed. A preview doesn't check whether it is held. */
   transferId?: string;
   network: SparkNetworkName;
+  approval: ApprovalPreview;
 }
 export interface LightningPayPreview {
   dryRun: true;
@@ -356,6 +443,24 @@ export interface LightningPayPreview {
   capReason: string;
   network: "lightning";
   preferSpark: boolean;
+  approval: ApprovalPreview;
+}
+/** The same call after the payment went through: nothing new was sent, and this is the earlier one. */
+export interface RepeatedLightningPayment {
+  /** The earlier send's id; its transfer id when it went over Spark. */
+  id: string | null;
+  transferId: string | null;
+  /** null when it went over Spark (sparkDirect). */
+  paymentPreimage: string | null;
+  settled: true;
+  sparkDirect?: true;
+  feeSats?: number;
+  alreadySent: true;
+  /** When it was sent (ms). */
+  sentAt: number;
+  holdId: string;
+  /** Holds sent as a replacement for this one: both were paid. */
+  alsoSent?: string[];
 }
 export type LightningPayResult = (LightningSendRequest | WalletTransfer) & {
   /** With the dedup store on: true means the original payment's result, replayed; nothing new left. */
@@ -390,6 +495,7 @@ export interface FulfillPreview {
   from: string;
   entries: Array<{ invoice: string; to: string; amount: string; type: "sats" | "tokens" }>;
   network: SparkNetworkName;
+  approval: ApprovalPreview;
 }
 export interface TokenTransferPreview {
   dryRun: true;
@@ -401,6 +507,7 @@ export interface TokenTransferPreview {
   unit: "tokens";
   estimatedFee: "0";
   network: SparkNetworkName;
+  approval: ApprovalPreview;
 }
 export interface BatchTokenTransferPreview {
   dryRun: true;
@@ -411,6 +518,7 @@ export interface BatchTokenTransferPreview {
   unit: "tokens";
   estimatedFee: "0";
   network: SparkNetworkName;
+  approval: ApprovalPreview;
 }
 export interface ClaimPreview {
   dryRun: true;
@@ -435,6 +543,7 @@ export interface WithdrawPreview {
   speed: "FAST" | "MEDIUM" | "SLOW";
   network: "bitcoin";
   quote: CoopExitFeeQuote | null;
+  approval: ApprovalPreview;
 }
 /**
  * `macaroon` + `preimage` are a bearer credential for the resource: don't log
@@ -561,7 +670,13 @@ export declare class SparkAgent {
 
   /**
    * A Spark-to-Spark transfer (free). The allowlist and the budget apply;
-   * the allowlist applies to a dry run too.
+   * the allowlist applies to a dry run too. When one of the user's limits says
+   * to ask first it throws APPROVAL_REQUIRED (err.question, err.holdId); after
+   * the user's yes is recorded, the same call sends, once. The same call after
+   * a payment in doubt checks that one first; after one that asked and went
+   * through it returns that one with alreadySent.
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @dryRun read
    * @throws {AgentError} LIMIT_DENIED
@@ -582,10 +697,46 @@ export declare class SparkAgent {
    * @throws {AgentError} PAYMENT_ALREADY_SETTLED
    * @throws {AgentError} TRANSFER_ID_CONFLICT
    * @throws {AgentError} SDK_UNSUPPORTED
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
+   * @throws {AgentError} CONCURRENT_PAYMENT_ATTEMPT
    */
   transfer(options: TransferOptions & { dryRun: true }): Promise<TransferPreview>;
-  transfer(options: TransferOptions & { dryRun?: false }): Promise<WalletTransfer>;
-  transfer(options: TransferOptions): Promise<TransferPreview | WalletTransfer>;
+  transfer(options: TransferOptions & { dryRun?: false }): Promise<WalletTransfer | RepeatedTransfer>;
+  transfer(options: TransferOptions): Promise<TransferPreview | WalletTransfer | RepeatedTransfer>;
+
+  /**
+   * Payments that asked first or ended in doubt, newest first. A finished one
+   * stays for 30 days.
+   * @sideEffect read
+   * @throws {AgentError} BAD_INPUT
+   * @throws {AgentError} APPROVALS_UNREADABLE
+   * @throws {AgentError} STORAGE_ERROR
+   */
+  heldPayments(options?: HeldPaymentsOptions): Promise<HeldPayment[]>;
+
+  /**
+   * Wait until another process records an answer to a hold's question, or
+   * timeoutMs passes; returns the hold as it stands. In chat, end the turn
+   * instead: the user's answer comes in their next message.
+   * @sideEffect read
+   * @throws {AgentError} BAD_INPUT
+   * @throws {AgentError} APPROVALS_UNREADABLE
+   * @throws {AgentError} STORAGE_ERROR
+   */
+  waitForHeld(holdId: string, options?: WaitForHeldOptions): Promise<HeldPayment>;
+
+  /**
+   * Take back a question nobody has answered. Returns the hold as it stands:
+   * an answered one is unchanged.
+   * @sideEffect read
+   * @throws {AgentError} BAD_INPUT
+   * @throws {AgentError} APPROVALS_UNREADABLE
+   * @throws {AgentError} STORAGE_ERROR
+   */
+  cancelHeld(holdId: string): Promise<HeldPayment>;
 
   /**
    * What became of a Spark send that ended in PAYMENT_COMMITTED carrying
@@ -666,6 +817,12 @@ export declare class SparkAgent {
   /**
    * Pay a BOLT11 invoice under the amount and fee ceilings and the budget,
    * with one persisted dedup id per invoice. Most callers want payAndSettle.
+   * When one of the user's limits says to ask first it throws
+   * APPROVAL_REQUIRED (err.question, err.holdId); after the user's yes is
+   * recorded, the same call pays, once, and waits up to a minute for the
+   * proof. The same call after that returns the first payment (alreadySent).
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @dryRun read
    * @throws {AgentError} LIMIT_DENIED
@@ -690,12 +847,17 @@ export declare class SparkAgent {
    * @throws {AgentError} DEDUP_ENTRY_UNREADABLE
    * @throws {AgentError} PAYMENT_ALREADY_SETTLED
    * @throws {AgentError} LIGHTNING_PAYMENT_FAILED
+   * @throws {AgentError} PAYMENT_RETURNING
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
    */
   payLightningInvoice(bolt11: string, options: PayLightningInvoiceOptions & { dryRun: true }): Promise<LightningPayPreview>;
-  payLightningInvoice(bolt11: string, options?: PayLightningInvoiceOptions & { dryRun?: false }): Promise<LightningPayResult>;
-  payLightningInvoice(bolt11: string, options?: PayLightningInvoiceOptions): Promise<LightningPayPreview | LightningPayResult>;
+  payLightningInvoice(bolt11: string, options?: PayLightningInvoiceOptions & { dryRun?: false }): Promise<LightningPayResult | RepeatedLightningPayment>;
+  payLightningInvoice(bolt11: string, options?: PayLightningInvoiceOptions): Promise<LightningPayPreview | LightningPayResult | RepeatedLightningPayment>;
 
   /**
    * The SSP's fee estimate for paying an invoice, in sats.
@@ -716,8 +878,11 @@ export declare class SparkAgent {
 
   /**
    * payLightningInvoice, then wait for the preimage (the proof of payment).
+   * It asks first, and answers a repeat, as payLightningInvoice does.
    * `settled: false` after the polls run out is NOT a failure: check
    * getLightningSendRequest(result.id) before anything else.
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @dryRun read
    * @throws {AgentError} LIMIT_DENIED
@@ -743,12 +908,17 @@ export declare class SparkAgent {
    * @throws {AgentError} PAYMENT_ALREADY_SETTLED
    * @throws {AgentError} LIGHTNING_PAYMENT_FAILED
    * @throws {AgentError} PREIMAGE_MISMATCH
+   * @throws {AgentError} PAYMENT_RETURNING
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
    */
   payAndSettle(bolt11: string, options: PayAndSettleOptions & { dryRun: true }): Promise<LightningPayPreview>;
-  payAndSettle(bolt11: string, options?: PayAndSettleOptions & { dryRun?: false }): Promise<SettleResult>;
-  payAndSettle(bolt11: string, options?: PayAndSettleOptions): Promise<LightningPayPreview | SettleResult>;
+  payAndSettle(bolt11: string, options?: PayAndSettleOptions & { dryRun?: false }): Promise<SettleResult | RepeatedLightningPayment>;
+  payAndSettle(bolt11: string, options?: PayAndSettleOptions): Promise<LightningPayPreview | SettleResult | RepeatedLightningPayment>;
 
   /**
    * A native Spark invoice for sats; omit amountSats for an amountless one.
@@ -770,6 +940,11 @@ export declare class SparkAgent {
   /**
    * Pay Spark invoices (sats or tokens). The allowlist applies to each
    * invoice's receiver, in a dry run too; the budget counts the sats ones.
+   * It asks first, and answers a repeat, as transfer does. A call that asks
+   * pays its invoices one at a time: when one fails, the same call again pays
+   * only the rest. Sats and tokens can't share a call that asks.
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @dryRun read
    * @throws {AgentError} LIMIT_DENIED
@@ -792,14 +967,23 @@ export declare class SparkAgent {
    * @throws {AgentError} PAYMENT_ALREADY_SETTLED
    * @throws {AgentError} TRANSFER_ID_CONFLICT
    * @throws {AgentError} SDK_UNSUPPORTED
+   * @throws {AgentError} INVOICE_EXPIRED
+   * @throws {AgentError} CONCURRENT_PAYMENT_ATTEMPT
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
    */
   fulfillInvoice(invoices: FulfillInvoiceEntry[], options: FulfillInvoiceOptions & { dryRun: true }): Promise<FulfillPreview>;
-  fulfillInvoice(invoices: FulfillInvoiceEntry[], options?: FulfillInvoiceOptions & { dryRun?: false }): Promise<FulfillSparkInvoiceResponse>;
-  fulfillInvoice(invoices: FulfillInvoiceEntry[], options?: FulfillInvoiceOptions): Promise<FulfillPreview | FulfillSparkInvoiceResponse>;
+  fulfillInvoice(invoices: FulfillInvoiceEntry[], options?: FulfillInvoiceOptions & { dryRun?: false }): Promise<FulfillSparkInvoiceResponse | RepeatedFulfillment>;
+  fulfillInvoice(invoices: FulfillInvoiceEntry[], options?: FulfillInvoiceOptions): Promise<FulfillPreview | FulfillSparkInvoiceResponse | RepeatedFulfillment>;
 
   /**
    * Send tokens. The allowlist applies; the sats budget doesn't count tokens.
-   * Returns the transaction hash.
+   * Returns the transaction hash. It asks first, and answers a repeat, as
+   * transfer does.
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @dryRun read
    * @throws {AgentError} LIMIT_DENIED
@@ -813,14 +997,23 @@ export declare class SparkAgent {
    * @throws {AgentError} SPARK_REFUSED
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
+   * @throws {AgentError} CONCURRENT_PAYMENT_ATTEMPT
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
+   * @throws {AgentError} PAYMENT_ALREADY_SETTLED
    */
   transferTokens(options: TransferTokensOptions & { dryRun: true }): Promise<TokenTransferPreview>;
-  transferTokens(options: TransferTokensOptions & { dryRun?: false }): Promise<string>;
-  transferTokens(options: TransferTokensOptions): Promise<TokenTransferPreview | string>;
+  transferTokens(options: TransferTokensOptions & { dryRun?: false }): Promise<string | RepeatedTokenTransfer>;
+  transferTokens(options: TransferTokensOptions): Promise<TokenTransferPreview | string | RepeatedTokenTransfer>;
 
   /**
    * Several token outputs in one transaction; one disallowed recipient blocks
-   * the batch. Returns the transaction hash.
+   * the batch. Returns the transaction hash. It asks first, and answers a
+   * repeat, as transfer does: one question for the whole batch.
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @dryRun read
    * @throws {AgentError} LIMIT_DENIED
@@ -834,10 +1027,17 @@ export declare class SparkAgent {
    * @throws {AgentError} SPARK_REFUSED
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
+   * @throws {AgentError} INVOICE_EXPIRED
+   * @throws {AgentError} PAYMENT_ALREADY_SETTLED
+   * @throws {AgentError} CONCURRENT_PAYMENT_ATTEMPT
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
    */
   batchTransferTokens(transfers: BatchTokenEntry[], options: BatchTransferTokensOptions & { dryRun: true }): Promise<BatchTokenTransferPreview>;
-  batchTransferTokens(transfers: BatchTokenEntry[], options?: BatchTransferTokensOptions & { dryRun?: false }): Promise<string>;
-  batchTransferTokens(transfers: BatchTokenEntry[], options?: BatchTransferTokensOptions): Promise<BatchTokenTransferPreview | string>;
+  batchTransferTokens(transfers: BatchTokenEntry[], options?: BatchTransferTokensOptions & { dryRun?: false }): Promise<string | RepeatedTokenTransfer>;
+  batchTransferTokens(transfers: BatchTokenEntry[], options?: BatchTransferTokensOptions): Promise<BatchTokenTransferPreview | string | RepeatedTokenTransfer>;
 
   /**
    * Claim a confirmed deposit at this wallet's static address. The SSP's fee
@@ -878,8 +1078,13 @@ export declare class SparkAgent {
   getWithdrawalFeeQuote(amountSats: number | bigint, onchainAddress: string): Promise<CoopExitFeeQuote | null>;
 
   /**
-   * A cooperative exit to an L1 address, bound to the quote it vetted. The
-   * allowlist and the budget (amount + fee) apply.
+   * A cooperative exit to an L1 address, bound to the fee it vetted, which
+   * comes out of `amount`. The allowlist and the budget (the amount) apply. It
+   * asks first, and answers a repeat, as transfer does; the question shows the
+   * highest fee, and a fee above that asks again. An exit in doubt is looked
+   * for in the history and never sent again by itself.
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @dryRun read
    * @throws {AgentError} LIMIT_DENIED
@@ -899,10 +1104,15 @@ export declare class SparkAgent {
    * @throws {AgentError} SPARK_REFUSED
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
+   * @throws {AgentError} CONCURRENT_PAYMENT_ATTEMPT
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
    */
   withdraw(options: WithdrawOptions & { dryRun: true }): Promise<WithdrawPreview>;
-  withdraw(options: WithdrawOptions & { dryRun?: false }): Promise<CoopExitRequest>;
-  withdraw(options: WithdrawOptions): Promise<WithdrawPreview | CoopExitRequest>;
+  withdraw(options: WithdrawOptions & { dryRun?: false }): Promise<CoopExitRequest | RepeatedWithdrawal>;
+  withdraw(options: WithdrawOptions): Promise<WithdrawPreview | CoopExitRequest | RepeatedWithdrawal>;
 
   /**
    * Sign with this wallet's identity key (hex DER). No money moves, but a
@@ -934,6 +1144,12 @@ export declare class SparkAgent {
    * true`, `paid: false`) and is refused across processes; with a different
    * body it is refused with CONCURRENT_PAYMENT_ATTEMPT before anything is
    * fetched or paid. No dry run: previewL402(url) shows the price.
+   * When one of the user's limits says to ask first it throws
+   * APPROVAL_REQUIRED; the yes covers this method, URL and body, at up to 5%
+   * above the quoted price. Each call after a delivered one is a new purchase;
+   * within five minutes of one that asked, it asks.
+   * With no limits set it can still ask, about an earlier payment like this
+   * one that ended in doubt, or never went through.
    * @sideEffect spend
    * @throws {AgentError} L402_HOLD_UNREADABLE
    * @throws {AgentError} LIMIT_DENIED
@@ -962,6 +1178,11 @@ export declare class SparkAgent {
    * @throws {PaymentCommittedError} PAYMENT_COMMITTED
    * @throws {AgentError} AGENT_CLOSED
    * @throws {AgentError} SERVICE_REDIRECTED
+   * @throws {AgentError} TRANSFER_ID_CONFLICT
+   * @throws {AgentError} APPROVAL_REQUIRED
+   * @throws {AgentError} APPROVAL_DECLINED
+   * @throws {AgentError} APPROVALS_FULL
+   * @throws {AgentError} APPROVALS_UNREADABLE
    */
   fetchL402(url: string, options?: FetchL402Options): Promise<L402Result>;
 
@@ -971,7 +1192,10 @@ export declare class SparkAgent {
    * USER_SWAP_RETURNED), so the next fetchL402 for it may buy again: a
    * second purchase if the earlier payment went through. Call it only on the
    * user's say-so. Removes the hold's file too (~/.spark/l402-holds/), so no
-   * later process finishes it either. Returns whether anything was held.
+   * later process finishes it either. Returns whether anything was held. A
+   * purchase the user was asked about is set aside instead: the next fetchL402
+   * closes its payment hold, never pays it, presents its pass if it turns out
+   * paid, and otherwise asks.
    * @sideEffect unlock
    * @throws {AgentError} BAD_INPUT
    * @throws {AgentError} STORAGE_ERROR

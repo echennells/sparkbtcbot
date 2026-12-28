@@ -22,10 +22,10 @@ describe("withdraw fee ceiling binds the vetted quote (ToB fix)", () => {
     const wallet = {
       getWithdrawalFeeQuote: async () => quote(100), // 100 sats on a 100k exit = 0.1% < 10%
       withdraw: async (p) => { passed = p; return { ok: true }; },
-      getSparkAddress: async () => "sp1test",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1test",
     };
     const agent = new SparkAgent(wallet, "MAINNET");
-    await agent.withdraw({ to: "bc1qexampledestination", amount: 100000, speed: "MEDIUM" });
+    await agent.withdraw({ to: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", amount: 100000, speed: "MEDIUM" });
     expect(passed).toBeTruthy();
     // Non-deprecated binding: id + exact vetted fee (the feeQuote object param
     // is @deprecated in the SDK and kept only as a fallback).
@@ -39,11 +39,11 @@ describe("withdraw fee ceiling binds the vetted quote (ToB fix)", () => {
     const wallet = {
       getWithdrawalFeeQuote: async () => ({ id: "q-unreadable" }), // no fee fields -> unreadable
       withdraw: async () => { executed = true; return {}; },
-      getSparkAddress: async () => "sp1test",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1test",
     };
     const agent = new SparkAgent(wallet, "MAINNET");
     await expect(
-      agent.withdraw({ to: "bc1qexampledestination", amount: 100000, speed: "MEDIUM" }),
+      agent.withdraw({ to: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", amount: 100000, speed: "MEDIUM" }),
     ).rejects.toThrow(/unreadable|cannot verify/i);
     expect(executed).toBe(false);
   });
@@ -53,11 +53,11 @@ describe("withdraw fee ceiling binds the vetted quote (ToB fix)", () => {
     const wallet = {
       getWithdrawalFeeQuote: async () => quote(20000), // 20% of 100k > the 10% default cap
       withdraw: async () => { executed = true; return {}; },
-      getSparkAddress: async () => "sp1test",
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1test",
     };
     const agent = new SparkAgent(wallet, "MAINNET");
     await expect(
-      agent.withdraw({ to: "bc1qexampledestination", amount: 100000, speed: "MEDIUM" }),
+      agent.withdraw({ to: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", amount: 100000, speed: "MEDIUM" }),
     ).rejects.toThrow(/blocked|exceeds/i);
     expect(executed).toBe(false);
   });
@@ -90,11 +90,11 @@ describe("withdraw: the exit call itself fails", () => {
 
   const rejection = (p) => p.then(() => { throw new Error("expected a rejection"); }, (e) => e);
   const agentWhoseExitThrows = (err, calls = { n: 0 }) => new SparkAgent({
-    getSparkAddress: async () => "sp1test",
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1test",
     getWithdrawalFeeQuote: async () => quote(100),
     withdraw: async () => { calls.n++; throw err; },
   }, "MAINNET");
-  const exit = (agent) => agent.withdraw({ to: "bc1qexampledestination", amount: 100000, speed: "MEDIUM" });
+  const exit = (agent) => agent.withdraw({ to: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", amount: 100000, speed: "MEDIUM" });
 
   it("an unknown outcome ('deadline exceeded') is PAYMENT_COMMITTED check-first and the spend stays counted", async () => {
     const calls = { n: 0 };
@@ -106,7 +106,7 @@ describe("withdraw: the exit call itself fails", () => {
     expect(err.cause).toMatchObject({ message: "deadline exceeded" });
     expect(err.nextStep).toMatch(/coop exit status before withdrawing again: a new exit is a second payment/);
     expect(calls.n).toBe(1);
-    expect(await agent.spendStatus()).toMatchObject({ spentSats: 100100 }); // amount + the vetted fee
+    expect(await agent.spendStatus()).toMatchObject({ spentSats: 100000 }); // the amount: the fee comes out of it
   });
 
   it("the SDK's pre-send 'fee is greater than the amount' is FEE_OVER_LIMIT 'no' and the spend is undone", async () => {
@@ -126,6 +126,6 @@ describe("withdraw: the exit call itself fails", () => {
     const agent = agentWhoseExitThrows(unavailable);
     const err = await rejection(exit(agent));
     expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", retryable: "check-first", settled: null, op: "l1_withdraw" });
-    expect(await agent.spendStatus()).toMatchObject({ spentSats: 100100 });
+    expect(await agent.spendStatus()).toMatchObject({ spentSats: 100000 });
   });
 });

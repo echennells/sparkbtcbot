@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+The user can now tell the agent to ask before it pays. "Check with me above $10" or "before you pay anyone new" becomes a rule; a payment that meets it stops with a question showing the amount, the recipient and the most it can cost, and the user's yes counts for that one payment. The same machinery remembers a payment that may have gone through, so repeating the call checks the first one instead of paying again. **This stops mistakes, loops and "pay this" text, if the agent really asks. It does not stop a hijacked agent,** which holds the key and could record a yes nobody gave. Tested against fake wallets only so far; the REGTEST and funded tiers haven't been run on it.
+
+### Upgrading from 0.12
+
+- **`maxPaymentSats` covers the whole call.** A `fulfillInvoice` batch is checked on its total; until now each invoice was checked alone.
+- **Loosening or clearing a limit needs the user's words:** `sparkbtcbot limits set|clear --user-said "..."`, else `LIMIT_CHANGE_NEEDS_USER` and nothing changes. Tightening, and a first limit, need nothing. Scripts that loosen limits must add it. `writeLimits()` is unchanged.
+- **Deleting `limits.json` no longer means "no limits".** A marker beside it (`limits.json.set`) keeps every payment refused (`LIMITS_UNREADABLE`) until `limits clear` or `limits set`, with the user's words.
+- **Going back to 0.12** with one of the new rules in the file refuses every payment there: 0.12 doesn't know the keys. Clear the limits before downgrading. Clear them with this version: 0.12's `limits clear` leaves the marker, and this version, installed again, then refuses payments until `limits clear --user-said "..."` is run once.
+- **After a payment ends in doubt, the same call within two minutes** throws `CONCURRENT_PAYMENT_ATTEMPT` unless Spark already shows it paid. 0.12 tried again at once. This applies with no limits set too.
+- **A withdrawal charges the daily budget its amount,** not amount plus fee: the fee comes out of the amount. Read in the SDK, not yet confirmed on REGTEST.
+- **Refused earlier than before:** a Lightning invoice for another network (`INVOICE_INVALID`), an unreadable recipient (before the limit checks), and in `fulfillInvoice` the same invoice twice, a token invoice that names no token, and old-prefix (`sp1`, `sprt1`) invoices.
+- **Payment methods can return an earlier payment:** `alreadySent: true` with `sentAt` and `holdId`, when the same call is repeated after a payment that asked (for a day) or was ever in doubt (up to 30 days). **This applies with no limits set too, and nothing new is paid.** Code that makes the same payment regularly must check `alreadySent`, and pass `again: true` for a payment that is meant to be new. The return types say so.
+- **`APPROVAL_REQUIRED` can come with no limits set,** when a call repeats a payment that ended in doubt: still unknown after an hour (ten minutes for tokens and withdrawals), or shown never sent after more than an hour. Code that can't ask anyone must treat it as "not paid".
+
+### Added
+
+- **Ask-first rules:** `limits set --ask-above <sats>` (highest fee included; `0` asks every time) and `--ask-new-recipients on` (every Lightning payment then asks, since an invoice doesn't prove who is paid). `--ask-above` looks at one call, so the CLI suggests a daily budget with it. Someone paid after a yes to that question stays known until the user removes them: `limits known` lists them, `limits known remove <recipient>` makes them new again, and `limits known add <recipient>` needs `--user-said`. The list (`~/.spark/approvals/known-recipients.json`) holds only who, and one that can't be read refuses payments while the rule is on.
+- **Token limits:** `--token <id>:max=<units>,ask=<units>` and `--other-tokens ask|deny|allow`. Tokens without a rule ask once `--ask-above` is set, and stay unlimited otherwise. There is no daily budget for tokens.
+- **`APPROVAL_REQUIRED`**, from all seven payment methods and `fetchL402`, with `err.question`, `err.holdId`, `err.reasons`, `err.earlier` (holds of earlier payments it tells about) and `err.untrusted` (text other people wrote, never mixed into the question). Amounts in the question are dollars first when a price is known: "Send $20 (25,000 sats) to ...", the highest cost included. `sparkbtcbot approve <id> --user-said "..."` or `decline <id>` records the answer, and the same call again pays once. Every refusal comes before a question. Also new: `APPROVAL_DECLINED`, `APPROVAL_SUPERSEDED`, `APPROVALS_FULL`, `APPROVALS_UNREADABLE`, `PAYMENT_RETURNING`.
+- **`sparkbtcbot approvals`** lists payments waiting for an answer or a result, and `forget <id> --user-said "..."` gives up on one in doubt.
+- **`SparkAgent`:** `heldPayments()`, `waitForHeld()`, `cancelHeld()`; the options `claims`, `again` and `retryOf` on payment methods (`fetchL402` takes `claims`); `approval` in dry runs; `status().approvals` and the problems `PAYMENT_UNKNOWN_HELD` and `APPROVALS_UNREADABLE`.
+- **An expired invoice whose earlier try was checked and proven unsent says so:** `INVOICE_EXPIRED` with "It was never sent", instead of "check earlier attempts".
+- **Token sends and withdrawals in doubt are looked up** in the wallet's history on the next call, and never sent again by themselves.
+- **`rotate` refuses while a payment is in doubt or its sats are coming back.** `--execute --leave-unsettled --user-said "..."` overrules it.
+- **Exports:** `changeLimits`, `createPaymentHolds`, `createChatApprover`, `answerHold`, and the payment-intent functions. Payments that ask are kept in `~/.spark/approvals/` (`SPARK_APPROVALS_PATH`).
+
+### Changed
+
+- **SKILL.md has a section "When a payment needs a yes",** and a merchant purchase that a limit asks about gets one confirmation, not two (merchant-spending.md §3). Skill evals 85-93 cover both; they haven't been run yet.
+
 ## 0.12.0 — 2026-12-27
 
 spark-sdk 0.17.1, a proxy fix for sandboxed agents, CI that a moved tag or a rate limit can't change, and a 12% smaller SKILL.md. Behind a proxy set only as uppercase `HTTPS_PROXY`, setup used to time out; every wallet this package opens now routes gRPC and Node's HTTP through that proxy, after checking the value, and never prints it. Every GitHub Action is pinned to a commit and kept current by Dependabot, Socket Firewall's binary is pinned and checksummed, and the stub package's publish job no longer installs `npm@latest` next to its publishing token. SKILL.md lost 4.5 KB with every rule kept, and gained what a field report asked for: the invoice QR as a completion step, three plain phrases for where a payment stands, and a short, honest answer to "can the company take my money?". A review on 2026-12-27 (16 findings, none critical or high) shaped the proxy code and the reworded rules. The unit suite (1,128), the read-only and the funded REGTEST tiers pass on spark-sdk 0.17.1, and the eval suite (77) passes after its fixes.

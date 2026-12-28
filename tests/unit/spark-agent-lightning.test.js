@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UUID, SparkWallet, decodeSparkAddress } from "@buildonspark/spark-sdk";
@@ -39,6 +39,7 @@ const mkAgent = () => {
   process.env.SPARK_LEAF_VAULT = "off";
   const calls = { pay: null };
   const wallet = {
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     getSparkAddress: async () => "sp1from",
     getLightningSendFeeEstimate: async () => 5,
     payLightningInvoice: async (params) => { calls.pay = params; return { id: "pay-1" }; },
@@ -164,6 +165,7 @@ describe("payLightningInvoice transferId dedup", () => {
     const second = new Promise((r) => { secondArrived = r; });
     let releaseSecond;
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => {
@@ -218,6 +220,7 @@ describe("audit hardening (wrapper)", () => {
     process.env.SPARK_LEAF_VAULT = "off";
     const calls = { pay: 0 };
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => { calls.pay++; if (err) throw err; return { id: "pay-1" }; },
@@ -249,6 +252,7 @@ describe("audit hardening (wrapper)", () => {
     const refusing = (idFor) => {
       process.env.SPARK_LEAF_VAULT = "off";
       return new SparkAgent({
+        getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
         getSparkAddress: async () => "sp1from",
         getLightningSendFeeEstimate: async () => 5,
         payLightningInvoice: async ({ transferId }) => { throw refusal(idFor(String(transferId))); },
@@ -282,6 +286,7 @@ describe("audit hardening (wrapper)", () => {
     const grpcErr = new Error("rpc error: code = AlreadyExists desc = transfer already exists");
     const { agent } = mkThrowing(grpcErr); // first-ever attempt for this store
     await expect(agent.payLightningInvoice(AMOUNTLESS, { amountSats: 500 })).rejects.toThrow(/AlreadyExists/);
+    await rm(process.env.SPARK_APPROVALS_PATH, { recursive: true, force: true }); // its process was killed: only the dedup store knows
     await expect(agent.payLightningInvoice(AMOUNTLESS, { amountSats: 500 })).rejects.toMatchObject({
       code: "PAYMENT_ALREADY_SETTLED", // second call: now reused — translated
     });
@@ -300,6 +305,7 @@ describe("audit hardening (wrapper)", () => {
     await mkIsolated();
     process.env.SPARK_LEAF_VAULT = "off";
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => ({ id: "pay-1", paymentPreimage: "aa".repeat(32) }),
@@ -330,6 +336,7 @@ describe("audit hardening (wrapper)", () => {
     process.env.SPARK_LEAF_VAULT = "off";
     let attempt = 0;
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => {
@@ -365,6 +372,7 @@ describe("audit hardening (wrapper)", () => {
       code: "PAYMENT_COMMITTED", reason: "EARLIER_ATTEMPT_OPEN",
     });
     expect(await readdir(dir)).toHaveLength(1); // a recorded id is kept: it may be the open payment's
+    await rm(process.env.SPARK_APPROVALS_PATH, { recursive: true, force: true }); // its process was killed: only the dedup store knows
     // The SDK's own wrapper may carry the operators' text only in originalError.
     const wrapped = Object.assign(new Error("Failed to initiate preimage swap"), { originalError: preimageRequestExists() });
     const { agent: viaChain } = mkThrowing(wrapped);
@@ -396,6 +404,7 @@ describe("audit hardening (wrapper)", () => {
     const { dir } = await mkIsolated();
     process.env.SPARK_LEAF_VAULT = "off";
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => ({ id: "pay-1" }),
@@ -439,6 +448,7 @@ describe("getLightningSendRequest passthrough", () => {
     process.env.SPARK_LEAF_VAULT = "off";
     let asked = null;
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getLightningSendRequest: async (id) => { asked = id; return { id, paymentPreimage: "aa".repeat(32) }; },
     };
     const agent = new SparkAgent(wallet, "MAINNET");
@@ -479,6 +489,7 @@ describe("payAndSettle", () => {
     process.env.SPARK_LEAF_VAULT = "off";
     let polls = 0;
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => ({ id: "pay-1" }),
@@ -501,6 +512,7 @@ describe("payAndSettle", () => {
     process.env.SPARK_LEAF_VAULT = "off";
     let polls = 0;
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 0,
       payLightningInvoice: async () => ({ id: "xfer-1", status: "TRANSFER_STATUS_SENDER_KEY_TWEAKED", transferDirection: "OUTGOING", totalValue: 500 }),
@@ -542,6 +554,7 @@ describe("amount-ceiling precedence (the guarded number must be the paid number)
     process.env.SPARK_LEAF_VAULT = "off";
     const calls = { pay: null };
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async (p) => { calls.pay = p; return { id: "pay-1" }; },
@@ -579,6 +592,7 @@ describe("payAndSettle terminal statuses", () => {
   const mkStatus = (status) => {
     process.env.SPARK_LEAF_VAULT = "off";
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => ({ id: "pay-1" }),
@@ -642,7 +656,7 @@ describe("payAndSettle terminal statuses", () => {
 describe("fetchL402 strictness", () => {
   const agent = () => {
     process.env.SPARK_LEAF_VAULT = "off";
-    return new SparkAgent({ getSparkAddress: async () => "sp1from" }, "MAINNET");
+    return new SparkAgent({ getSparkAddress: async () => "sp1from", getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248" }, "MAINNET");
   };
 
   it("REFUSES an unknown option instead of silently ignoring it (dryRun used to pay)", async () => {
@@ -670,6 +684,7 @@ describe("Spark-direct and hash-bound payments", () => {
     process.env.SPARK_LEAF_VAULT = "off";
     const calls = { pay: null, estimates: 0 };
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => { calls.estimates++; return 5; },
       payLightningInvoice: async (params) => { calls.pay = params; return { id: "pay-1" }; },
@@ -790,6 +805,7 @@ describe("a spliced Spark fallback, through the real SDK", () => {
     process.env.SPARK_LN_DEDUP_PATH = mkdtempSync(join(tmpdir(), "agent-splice-dedup-"));
     const rails = [];
     const wallet = Object.create(SparkWallet.prototype);
+    wallet.getIdentityPublicKey = async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248";
     Object.assign(wallet, {
       logger: { warn() {}, info() {}, debug() {}, error() {}, trace() {} },
       assertInvoiceNetworkMatchesWallet: () => 0, // Network.MAINNET
@@ -843,6 +859,7 @@ describe("the reported Lightning fee", () => {
     process.env.SPARK_LEAF_VAULT = "off";
     const asked = [];
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async (p) => {
@@ -1051,12 +1068,14 @@ describe("payment-safety edges", () => {
     let attempts = 0;
     process.env.SPARK_LEAF_VAULT = "off";
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => { attempts++; throw new Error("deadline exceeded"); }, // proves nothing
     };
     const agent = new SparkAgent(wallet, "MAINNET");
     await expect(agent.payLightningInvoice(inv, { maxAmountSats: 5000 })).rejects.toMatchObject({ code: "PAYMENT_COMMITTED" });
+    await rm(process.env.SPARK_APPROVALS_PATH, { recursive: true, force: true }); // its process was killed: only the dedup store knows
     const clock = vi.spyOn(Date, "now").mockReturnValue((now + 180) * 1000); // the invoice has expired
     try {
       await expect(agent.payLightningInvoice(inv, { maxAmountSats: 5000 })).rejects.toMatchObject({
@@ -1083,12 +1102,14 @@ describe("payment-safety edges", () => {
       let attempts = 0;
       process.env.SPARK_LEAF_VAULT = "off";
       const wallet = {
+        getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
         getSparkAddress: async () => "sp1from",
         getLightningSendFeeEstimate: async () => 5,
         payLightningInvoice: async () => { attempts++; throw new Error("deadline exceeded"); }, // outcome unknown
       };
       const agent = new SparkAgent(wallet, "MAINNET");
       await expect(agent.payLightningInvoice(inv, { maxAmountSats: 5000 })).rejects.toMatchObject({ code: "PAYMENT_COMMITTED" });
+      await rm(process.env.SPARK_APPROVALS_PATH, { recursive: true, force: true }); // its process was killed: only the dedup store knows
       await breakIt(join(process.env.SPARK_LN_DEDUP_PATH, `${invoiceDedupKey(inv)}.json`));
       const clock = vi.spyOn(Date, "now").mockReturnValue((now + 180) * 1000); // the invoice has expired
       try {
@@ -1117,6 +1138,7 @@ describe("payment-safety edges", () => {
     // Refused by the SDK before sending.
     const inv = freshInvoice(KNOWN_INVOICE, now - 3600 + 90);
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => { throw new SparkValidationError("Total target amount exceeds available balance", { field: "amount" }); },
@@ -1189,6 +1211,7 @@ describe("payment-safety edges", () => {
   it("payAndSettle on PREIMAGE_PROVIDING_FAILED throws PAYMENT_COMMITTED instead of 'failed'", async () => {
     process.env.SPARK_LEAF_VAULT = "off";
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => ({ id: "pay-1", encodedInvoice: AMOUNTLESS }),

@@ -53,7 +53,7 @@ describe("fetchL402 redirects over real fetch (loopback)", () => {
   });
 
   const mkAgent = () => {
-    const agent = new SparkAgent({ getSparkAddress: async () => "sp1x", getLightningSendRequest: async () => null }, "MAINNET");
+    const agent = new SparkAgent({ getSparkAddress: async () => "sp1x", getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getLightningSendRequest: async () => null }, "MAINNET");
     const pays = [];
     agent.payAndSettle = async (inv) => { pays.push(inv); return { settled: true, paymentPreimage: "abc123", id: "send-1" }; };
     return { agent, pays };

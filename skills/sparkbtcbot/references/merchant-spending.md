@@ -17,10 +17,8 @@ Whatever returns the invoice — REST response, MCP tool result, CLI output — 
 import { decodeInvoiceSats, checkInvoiceAgainstQuote } from "sparkbtcbot-skill";
 
 // `confirm` is REQUIRED, not optional: an async callback that shows the preview
-// and returns true only on an explicit human yes. It is a parameter rather than
-// a comment because a confirmation step written as a comment is not a step —
-// an earlier version of this example assigned `preview` and never read it, and
-// would have shipped an unattended auto-payer to anyone who copied it.
+// and returns true only on an explicit human yes. It is a parameter
+// because a confirmation step written as a comment is not a step.
 async function payMerchantCheckout(agent, bolt11, quotedSats, {
   confirm,
   maxAmountSats = 50_000,
@@ -53,7 +51,9 @@ async function payMerchantCheckout(agent, bolt11, quotedSats, {
   // approves a verdict that doesn't describe the payment made. (SparkAgent
   // only — the raw SDK has NO dryRun and would sign-and-send; see SKILL.md.)
   const preview = await agent.payLightningInvoice(bolt11, { ...payOptions, dryRun: true });
-  if (!(await confirm(preview))) throw new Error("Payment cancelled by the operator");
+  // One yes per purchase: when the user's limits ask about this payment, the
+  // call below throws APPROVAL_REQUIRED, and that question is the confirmation (§3).
+  if (!preview.approval.needed && !(await confirm(preview))) throw new Error("Payment cancelled by the operator");
 
   // payAndSettle = pay + wait for the preimage (§4's proof of payment). It
   // throws LIGHTNING_PAYMENT_FAILED when the payment failed for good: the
@@ -88,11 +88,15 @@ When a value fails these checks, tell the user in one plain sentence ("the store
 
 ## 2. Know what actually bounds this spend (mostly: nothing)
 
-The recipient allowlist (`~/.spark/recipients.allow`) **cannot see Lightning** — merchant checkouts pay a node embedded in a BOLT11, not an address. Through the `SparkAgent` wrapper, two things do bound merchant spend: the per-call `maxAmountSats` ceiling (§1) and a **cumulative daily budget** (the user's spending limits, `SPARK_DAILY_BUDGET_SATS`, or a sealed one; rolling 24h, enforced by `lib/spend-ledger.js` across all sats paths) — the latter is what stops a *loop* of individually-valid purchases. Both live in the agent's own process: they bound mistakes and runaway loops, not a compromised process calling the raw SDK, which skips all of it. No control here survives full process compromise — the funded balance is the only spending authority that does, so when merchant spending is routine, keep the wallet at an operational float and top it up rather than parking a large balance.
+The recipient allowlist (`~/.spark/recipients.allow`) **cannot see Lightning** — merchant checkouts pay a node embedded in a BOLT11, not an address. Through the `SparkAgent` wrapper, two things do bound merchant spend: the per-call `maxAmountSats` ceiling (§1) and a **cumulative daily budget** (the user's spending limits, `SPARK_DAILY_BUDGET_SATS`, or a sealed one; rolling 24h, enforced by `lib/spend-ledger.js` across all sats paths) — the latter is what stops a *loop* of individually-valid purchases. Both live in the agent's own process: they bound mistakes and runaway loops, not a compromised process calling the raw SDK. Only the funded balance bounds that, so when merchant spending is routine, keep a small float and top it up.
 
 ## 3. Confirm before buying
 
-Assume every merchant purchase is **instant and non-refundable** unless the merchant doc says otherwise. Default flow: preview (product, denomination, the sats price and the Spark→Lightning fee (~0.25%; `estimatedFee` from a `payLightningInvoice` dry run) as separate lines, plus their total) → explicit user go-ahead → pay. Skip confirmation only when the user has explicitly opted into autonomous purchasing *with a stated budget* — and put that budget in `SPARK_DAILY_BUDGET_SATS` so it is enforced by the spend ledger, not just remembered. Two more things settle at this step, before any payment:
+Assume every merchant purchase is **instant and non-refundable** unless the merchant doc says otherwise. Default flow: preview (product, denomination, the sats price and the Spark→Lightning fee (~0.25%; `estimatedFee` from a `payLightningInvoice` dry run) as separate lines, plus their total) → explicit user go-ahead → pay. Skip confirmation only when the user has explicitly opted into autonomous purchasing *with a stated budget* — and put that budget in `SPARK_DAILY_BUDGET_SATS` so it is enforced by the spend ledger, not just remembered.
+
+**If the user's limits ask about this payment, ask once, not twice** (a dry run's `approval.needed`, or `APPROVAL_REQUIRED`). Settle the product and the receipt email, create the checkout, make the payment call, and show one message: product, price, fee, when the invoice expires, and `err.question`. That yes confirms the purchase and answers the question: record it (`SKILL.md` → When a payment needs a yes) and make the same call again. After a result in doubt, repeat `agent.payAndSettle(bolt11, payOptions)` itself, not the helper: its dry run refuses an expired invoice before looking for the earlier payment.
+
+Two more things settle at this step, before any payment:
 
 - **Never volunteer the user's personal data to a merchant without asking first.** An email, phone number, or address in a merchant's order database is permanent and outside the user's control. Even when you hold the user's email and a receipt would be convenient, sharing it is the user's call, not yours — ask ("want the receipt sent to your email, or keep this purchase anonymous?") as part of the confirmation. Merchants never gate this for you; the gate is here.
 - **Know where the record will go.** Check whether the merchant offers a receipt channel at all. If it has none — common for anonymity-first merchants — then the API response you persist is the ONLY durable record of the purchase: save the deliverable and the order handles somewhere the user keeps, and say so explicitly when handing it over.

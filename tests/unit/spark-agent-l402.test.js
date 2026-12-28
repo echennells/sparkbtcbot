@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { inspect } from "node:util";
 import { SparkAgent } from "../../skills/sparkbtcbot/scripts/spark-agent.js";
 import { freshInvoice } from "../helpers/bolt11.js";
+import { testSparkAddress } from "../helpers/spark-address.js";
 import { createL402HoldStore } from "../../lib/l402-holds.js";
 
 // Amount-ful sample (2,000 sats embedded) from light-bolt11-decoder's README.
@@ -47,6 +48,7 @@ const mkAgent = () => {
   process.env.SPARK_LEAF_VAULT = "off";
   const calls = { pay: null };
   const wallet = {
+    getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     getSparkAddress: async () => "sp1from",
     getLightningSendFeeEstimate: async () => 5,
     payLightningInvoice: async (params) => { calls.pay = params; return { paymentPreimage: "abc123preimage" }; },
@@ -213,7 +215,7 @@ describe("fetchL402 after payment: in-process recovery", () => {
     return settled;
   };
   const mk = () => {
-    const wallet = { getSparkAddress: async () => "sp1from", getLightningSendRequest: async () => null };
+    const wallet = { getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248", getSparkAddress: async () => "sp1from", getLightningSendRequest: async () => null };
     const agent = new SparkAgent(wallet, "MAINNET");
     const pay = vi.spyOn(agent, "payAndSettle").mockResolvedValue({ settled: true, paymentPreimage: "abc123preimage", id: "pay-1" });
     return { agent, wallet, pay };
@@ -409,6 +411,7 @@ describe("fetchL402 after payment: in-process recovery", () => {
   it("a preimage that doesn't prove the invoice blocks the URL (L402_NO_PROOF) until forgetL402", async () => {
     stubFetch([resp(402, { invoice: KNOWN_INVOICE, macaroon: "mac1" })]);
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: vi.fn(async () => ({ id: "send-1", paymentPreimage: "aa".repeat(32) })),
@@ -495,6 +498,7 @@ describe("fetchL402 after payment: in-process recovery", () => {
       const inv = await invoice2000();
       const sendStatus = { status };
       const wallet = {
+        getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
         getSparkAddress: async () => "sp1from",
         getLightningSendFeeEstimate: async () => 5,
         payLightningInvoice: vi.fn(async () => ({ id: "send-1", status: "LIGHTNING_PAYMENT_INITIATED" })),
@@ -1129,6 +1133,7 @@ describe("fetchL402 after payment: in-process recovery", () => {
   it("cleanup() while a sent payment is still pending: the purchase stays held, and the next process doesn't buy again", async () => {
     const inv = await invoice2000();
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: vi.fn(async () => ({ id: "send-1", status: "LIGHTNING_PAYMENT_INITIATED" })),
@@ -1392,6 +1397,7 @@ describe("fetchL402 after payment: in-process recovery", () => {
     const inv = await invoice2000();
     const sendStatus = { status: "LIGHTNING_PAYMENT_INITIATED" };
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: vi.fn(async () => ({ id: "send-1", status: "LIGHTNING_PAYMENT_INITIATED" })),
@@ -1447,6 +1453,7 @@ describe("fetchL402 settling a held payment counts the spend once", () => {
     let attempt = 0;
     const replay = { id: "send-1", encodedInvoice: KNOWN_INVOICE, status: "TRANSFER_COMPLETED", paymentPreimage: KNOWN_PREIMAGE };
     const wallet = {
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
       getSparkAddress: async () => "sp1from",
       getLightningSendFeeEstimate: async () => 5,
       payLightningInvoice: async () => {
@@ -1487,6 +1494,7 @@ describe("fetchL402 settling a held payment counts the spend once", () => {
       }),
       getLightningSendRequest: async () => done,
       transfer: async () => ({ id: "t1" }),
+      getIdentityPublicKey: async () => "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248",
     };
     return { wallet, agent: new SparkAgent(wallet, "MAINNET") };
   };
@@ -1534,7 +1542,7 @@ describe("fetchL402 settling a held payment counts the spend once", () => {
     vi.stubGlobal("fetch", async () => { fetches++; return resp(402, { invoice: KNOWN_INVOICE, macaroon: "mac1" }); });
 
     await expect(agent.fetchL402("https://api.example/paid", { maxAmountSats: 3000 })).rejects.toMatchObject({ code: "PAYMENT_COMMITTED" });
-    await agent.transfer({ to: "sp1x", amount: 1500 });
+    await agent.transfer({ to: testSparkAddress("MAINNET"), amount: 1500 });
     for (let i = 0; i < 2; i++) {
       const err = await agent.fetchL402("https://api.example/paid", { maxAmountSats: 3000 }).catch((e) => e);
       expect(err).toMatchObject({ code: "SPEND_BUDGET_EXCEEDED", retryable: "no" });

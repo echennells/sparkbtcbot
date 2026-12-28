@@ -11,6 +11,8 @@
 //
 //   rotate                 the plan: balances, what blocks it, the new address. Nothing moves.
 //   rotate --execute       do it (the order below is the crash-safety story)
+//   rotate --execute --leave-unsettled --user-said "..."
+//                          the same although a payment is unsettled (below)
 //   rotate --resume        finish a rotation that was interrupted
 //   rotate --check-old     look at retired wallets for anything that arrived since
 //   rotate --check-old --sweep   claim their deposits and move what they hold to this wallet
@@ -25,6 +27,13 @@
 //   4. seed.enc.next -> seed.enc (atomic), the old backup filed beside the
 //      retired seed, a sealed ledger re-signed under the new key with its
 //      window kept, a fresh backup for the new wallet, a manifest.
+//
+// It refuses while a payment is in doubt, failed with its sats still coming
+// back, or an L402 purchase is unfinished: only the old wallet can say what
+// became of those. The words may have leaked, though, and some never settle,
+// so the user can overrule it (--leave-unsettled). It still waits for a send
+// that is running, and lists what it leaves; those records stay, so a repeat
+// of such a payment asks first. Open questions and unused yeses are closed.
 //
 // The sweep goes around the daily budget, the user's spending limits and the
 // allowlist, by construction rather than by a flag: its destination is the
@@ -52,22 +61,27 @@ import { atomicWriteFile } from "../../../lib/atomic-file.js";
 import { ensureWalletPrivacy, privacyPreferenceFromEnv } from "../../../lib/wallet-privacy.js";
 import { sparkWalletOptions } from "../../../lib/wallet-options.js";
 import { createL402HoldStore } from "../../../lib/l402-holds.js";
+import { createPaymentHolds, summarizeHold } from "../../../lib/payment-holds.js";
 import { snapshotLeafVault, defaultVaultPath } from "./leaf-vault.js";
 
 const USAGE =
-  "Usage: sparkbtcbot rotate [--execute | --resume | --check-old [--sweep]]\n\n" +
+  "Usage: sparkbtcbot rotate [--execute | --resume | --check-old [--sweep]]\n" +
+  "       sparkbtcbot rotate --execute --leave-unsettled --user-said \"<the user's words>\"\n\n" +
   "Retire this wallet's seed and move every sat and token to a freshly generated\n" +
   "wallet: the fix when the recovery words may have leaked (shown in a chat, copied\n" +
   "somewhere). With no flag it is a DRY RUN: it prints the plan and moves nothing.\n" +
   "  --execute     do it: both seeds go to disk before anything moves, then the sweep\n" +
   "  --resume      finish a rotation that was interrupted (seed.enc.next exists)\n" +
   "  --check-old   look at retired wallets for anything that arrived since\n" +
-  "  --sweep       with --check-old: claim their deposits, move it all to this wallet\n\n" +
+  "  --sweep       with --check-old: claim their deposits, move it all to this wallet\n" +
+  "  --leave-unsettled   with --execute: rotate although a payment is in doubt, its sats\n" +
+  "                are still coming back, or an L402 purchase is unfinished. Only when the\n" +
+  "                user, shown that list, said so; --user-said takes their words\n\n" +
   "Run --execute ONLY because the user asked, in their own message, after seeing\n" +
   "the dry run. Afterwards the recovery words are new: the old ones no longer hold\n" +
   "the money. Reads SPARK_PASSPHRASE like the wallet does.\n\n" +
   "Env: SPARK_PASSPHRASE, SPARK_NETWORK, SPARK_SEED_PATH, SPARK_LEAF_VAULT_PATH,\n" +
-  "SPARK_SPEND_LEDGER_PATH, SPARK_L402_HOLDS_PATH, SPARK_PRIVACY.\n";
+  "SPARK_SPEND_LEDGER_PATH, SPARK_L402_HOLDS_PATH, SPARK_APPROVALS_PATH, SPARK_PRIVACY.\n";
 
 const exists = (p) => access(p).then(() => true, () => false);
 const retiredRoot = (seedPath) => join(dirname(seedPath), "retired");
@@ -277,10 +291,11 @@ const stillThere = (left) => (unsettled(left)
 // left a rotation that neither --execute nor --resume would touch (review
 // 2026-11-09, ROT-4). It holds the two identities and the start time; the
 // paths are derived from them, never read back (ROT-7).
-export async function stageSeeds({ seedPath, passphrase, oldPayload, newMnemonic, oldKey, newHoldings, now = new Date() }) {
+export async function stageSeeds({ seedPath, passphrase, oldPayload, newMnemonic, oldKey, newHoldings, leftUnsettled, now = new Date() }) {
   const state = {
     schema: "sparkbtcbot.rotation.v1", state: "staging", startedAt: now.toISOString(),
     old: { identityPublicKey: oldKey }, new: { identityPublicKey: newHoldings.identityPublicKey, sparkAddress: newHoldings.address },
+    ...(leftUnsettled ? { leftUnsettled } : {}),
   };
   try {
     await atomicWriteFile(statePath(seedPath), JSON.stringify(state, null, 2) + "\n", { mode: 0o600, exclusive: true });
@@ -367,6 +382,7 @@ async function writeManifest(seedPath, state, oldHoldings, swept, now) {
     sweptTokens: swept.tokens.map((t) => ({ tokenIdentifier: t.tokenIdentifier, amount: String(t.amount), ticker: t.ticker })),
     tokensLeftBehind: (swept.leftBehind ?? []).map((t) => ({ tokenIdentifier: t.tokenIdentifier, amount: String(t.amount), ticker: t.ticker, reason: t.reason })),
     successor: state.new,
+    ...(state.leftUnsettled ? { leftUnsettled: state.leftUnsettled } : {}),
     ...(swept.note ? { note: swept.note } : {}),
   };
   await atomicWriteFile(join(state.retiredDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
@@ -436,8 +452,58 @@ const AFTER =
   "  - The spending limits are unchanged. A running agent process still holds the old\n" +
   "    wallet: restart it.\n";
 
+const SEND_WAIT_MS = 120_000;
+
+// What only this wallet can settle: payments in doubt or returning, and
+// unfinished L402 purchases. `running`: one of them is being sent right now.
+async function openPayments(holdStore = createPaymentHolds(), l402Store = createL402HoldStore()) {
+  const holds = (await holdStore.list()).filter((h) => ["unsettled", "returning"].includes(h.state));
+  const l402 = await l402Store.list();
+  const buying = (r) => {
+    if (r.state !== "buying" || !r.pid) return false;
+    try { process.kill(r.pid, 0); return true; } catch (err) { return err?.code === "EPERM"; }
+  };
+  return {
+    holds, l402, running: holds.some((h) => holdStore.sending(h)) || l402.some(buying),
+    lines: [
+      ...holds.map((h) => `  payment ${h.id}, ${h.state === "returning" ? "failed, its sats are still coming back" : "may have gone through"}: ${summarizeHold(h).payment.replace(/\n/g, "\n    ")}\n`),
+      ...l402.map((r) => `  L402 purchase ${r.method ?? ""} ${r.host ?? "?"}${r.path ?? ""}, ${r.state ?? "unfinished"}\n`),
+    ],
+  };
+}
+
+async function refuseOpenPayments({ leave, waitMs, log }) {
+  let open = await openPayments();
+  if (!leave) {
+    if (open.l402.length) {
+      throw new Refusal(
+        `${open.l402.length} unfinished L402 purchase(s) belong to this wallet (status().l402.held). Finish each with fetchL402, ` +
+          `or lift it with forgetL402 on the user's say-so, then rotate. Their payments can't be settled from a new wallet. Nothing changed.\n${open.lines.join("")}${OVERRULE}`,
+      );
+    }
+    if (open.holds.length) {
+      throw new Refusal(
+        `${open.holds.length} payment(s) of this wallet aren't settled. Repeat each call, which looks first and never pays twice, or \`sparkbtcbot forget\` it ` +
+          `on the user's say-so, then rotate. A new wallet can't tell what became of them. Nothing changed.\n${open.lines.join("")}${OVERRULE}`,
+      );
+    }
+    return open;
+  }
+  const until = Date.now() + waitMs;
+  if (open.running) log("a payment is being sent right now; waiting for it");
+  while (open.running) {
+    if (Date.now() >= until) throw new Refusal(`A payment is still being sent. Run the same command again when it has finished. Nothing changed.\n${open.lines.join("")}`);
+    await new Promise((r) => { setTimeout(r, Math.min(1_000, waitMs)); });
+    open = await openPayments();
+  }
+  return open;
+}
+const OVERRULE =
+  "If the words may have leaked, waiting is a risk of its own: show the user this list. On their yes, " +
+  "`sparkbtcbot rotate --execute --leave-unsettled --user-said \"<their words>\"` rotates anyway.";
+
 // --- The three runs. Each returns an exit code and writes its own report.
-export async function runRotate({ execute = false, deps = defaultDeps, out = (s) => stdout.write(s), log = (s) => stderr.write(`  ${s}\n`), environment = env, settleWaitMs = SETTLE_WAIT_MS } = {}) {
+export async function runRotate({ execute = false, leaveUnsettled = false, userSaid, sendWaitMs = SEND_WAIT_MS, deps = defaultDeps, out = (s) => stdout.write(s), log = (s) => stderr.write(`  ${s}\n`), environment = env, settleWaitMs = SETTLE_WAIT_MS } = {}) {
   const network = environment.SPARK_NETWORK || "MAINNET";
   const seedPath = environment.SPARK_SEED_PATH || DEFAULT_SEED_PATH;
   if (await exists(`${seedPath}.next`) || await exists(statePath(seedPath))) {
@@ -445,13 +511,7 @@ export async function runRotate({ execute = false, deps = defaultDeps, out = (s)
   }
   const passphrase = takePassphrase(environment);
   const oldPayload = await loadSeedPayload({ passphrase, path: seedPath });
-  const holds = (await createL402HoldStore().list()).length;
-  if (holds) {
-    throw new Refusal(
-      `${holds} unfinished L402 purchase(s) belong to this wallet (status().l402.held). Finish each with fetchL402, ` +
-        "or lift it with forgetL402 on the user's say-so, then rotate. Their payments can't be settled from a new wallet. Nothing changed.",
-    );
-  }
+  const open = await refuseOpenPayments({ leave: leaveUnsettled, waitMs: sendWaitMs, log });
   const ledgerPath = environment.SPARK_SPEND_LEDGER_PATH || DEFAULT_SPEND_LEDGER_PATH;
   const sealedEntries = await readSealedWindow(oldPayload, ledgerPath);
   const oldWallet = await deps.openWallet(oldPayload.mnemonic, network);
@@ -462,6 +522,7 @@ export async function runRotate({ execute = false, deps = defaultDeps, out = (s)
     const old = await readHoldings(oldWallet, { depositAddress: execute });
     out(`Rotation plan (${network}):\nThis wallet, to be retired:\n${fmt(old)}\nEverything spendable moves to a freshly generated wallet.\n`);
     for (const n of leftBehind(old)) out(`Left behind: ${n}; \`rotate --check-old\` picks them up later.\n`);
+    if (open.lines.length) out(`Not settled, and left that way:\n${open.lines.join("")}Before paying any of them again, look at \`rotate --check-old\`; sats that come back arrive there too.\n`);
     out(HISTORY_NOTE);
     if (!execute) {
       out("\nDry run: nothing moved, nothing written. Show the user this plan; run `sparkbtcbot rotate --execute` only on their yes.\n");
@@ -470,7 +531,8 @@ export async function runRotate({ execute = false, deps = defaultDeps, out = (s)
     fresh = await deps.generateWallet(network);
     const neu = await readHoldings(fresh.wallet);
     log(`new wallet ${neu.address}`);
-    const state = await stageSeeds({ seedPath, passphrase, oldPayload, newMnemonic: fresh.mnemonic, oldKey: old.identityPublicKey, newHoldings: neu });
+    const state = await stageSeeds({ seedPath, passphrase, oldPayload, newMnemonic: fresh.mnemonic, oldKey: old.identityPublicKey, newHoldings: neu,
+      ...(open.lines.length ? { leftUnsettled: { userSaid, holds: open.holds.map((h) => h.id), l402: open.l402.length } } : {}) });
     log(`old seed kept at ${join(state.retiredDir, "seed.enc")}; new seed staged at ${state.nextPath}`);
     return await finish({ seedPath, network, environment, state, sealedEntries, passphrase, oldMnemonic: oldPayload.mnemonic, newMnemonic: fresh.mnemonic, oldWallet, newWallet: fresh.wallet, old, out, log, settleWaitMs });
   } finally {
@@ -484,6 +546,13 @@ async function finish({ seedPath, network, environment, state, sealedEntries, pa
     try { await ensureWalletPrivacy(newWallet); log("privacy on for the new wallet"); }
     catch (err) { log(`privacy could not be turned on for the new wallet yet (${err?.message ?? err}); its next boot retries`); }
   }
+  // Questions about the wallet being retired: a yes given for it must not be
+  // spent from the new one.
+  const closed = await createPaymentHolds().closeOpen().catch((err) => {
+    log(`open payment questions couldn't be closed (${err?.message ?? err}); a yes given for the old wallet still doesn't count for the new one`);
+    return 0;
+  });
+  if (closed) log(`${closed} payment(s) waiting for an answer, or approved and not sent, closed: the same call asks again from the new wallet`);
   let swept;
   let movedSats;
   let left;
@@ -726,18 +795,28 @@ function takePassphrase(environment) {
 
 export async function main(args = process.argv.slice(2)) {
   if (args.includes("--help") || args.includes("-h")) { stdout.write(USAGE); return exit(0); }
-  const known = new Set(["--execute", "--resume", "--check-old", "--sweep"]);
+  // --user-said takes a value; the rest are bare.
+  let userSaid;
+  const said = args.findIndex((a) => a === "--user-said" || a.startsWith("--user-said="));
+  if (said >= 0) {
+    const inline = args[said] !== "--user-said";
+    userSaid = inline ? args[said].slice("--user-said=".length) : args[said + 1] ?? "";
+    args = args.toSpliced(said, inline ? 1 : 2);
+  }
+  const leave = args.includes("--leave-unsettled");
+  const wrongLeave = leave !== (userSaid !== undefined) || (leave && (!args.includes("--execute") || !userSaid.trim() || userSaid.startsWith("--")));
+  const known = new Set(["--execute", "--resume", "--check-old", "--sweep", "--leave-unsettled"]);
   const bad = args.filter((a) => !known.has(a));
   const modes = ["--execute", "--resume", "--check-old"].filter((m) => args.includes(m));
-  if (bad.length || modes.length > 1 || (args.includes("--sweep") && !args.includes("--check-old")) || new Set(args).size !== args.length) {
-    stderr.write(`rotate: ${bad.length ? `unknown argument(s): ${bad.join(" ")}` : "pick one of --execute, --resume, --check-old (--sweep goes with --check-old)"}\n\n${USAGE}`);
+  if (bad.length || wrongLeave || modes.length > 1 || (args.includes("--sweep") && !args.includes("--check-old")) || new Set(args).size !== args.length) {
+    stderr.write(`rotate: ${bad.length ? `unknown argument(s): ${bad.join(" ")}` : wrongLeave ? "--leave-unsettled goes with --execute and --user-said \"<the user's words>\"" : "pick one of --execute, --resume, --check-old (--sweep goes with --check-old)"}\n\n${USAGE}`);
     return exit(2);
   }
   try {
     let code;
     if (args.includes("--resume")) code = await runResume();
     else if (args.includes("--check-old")) code = await runCheckOld({ sweepNow: args.includes("--sweep") });
-    else code = await runRotate({ execute: args.includes("--execute") });
+    else code = await runRotate({ execute: args.includes("--execute"), leaveUnsettled: leave, userSaid });
     return exit(code);
   } catch (err) {
     stderr.write(`rotate: ${err?.code ? `[${err.code}${err.retryable ? `, retry: ${err.retryable}` : ""}] ` : ""}${err?.message ?? err}\n${err?.nextStep ? `Next: ${err.nextStep}\n` : ""}`);

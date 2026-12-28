@@ -26,6 +26,10 @@ export const COMMANDS = {
   "reset-ledger":    { module: "./reset-ledger.js",         summary: "write a fresh signed spend ledger — the legitimate reset (operator ceremony)" },
   "viewer":          { module: "./viewer-key.js",           summary: "read-only access to a PRIVATE wallet without its seed: status, grant, revoke, pubkey, balance" },
   "limits":          { module: "./limits-cli.js",           summary: "show/set/clear the user's spending limits (set only on the user's own message)" },
+  "approve":         { module: "./approve-cli.js", verb: "approve", summary: "record the user's yes to one payment that asked first (only on their own message)" },
+  "decline":         { module: "./approve-cli.js", verb: "decline", summary: "record the user's no, or take back a yes that hasn't been used" },
+  "forget":          { module: "./approve-cli.js", verb: "forget", summary: "never send a payment in doubt again (only on the user's own message)" },
+  "approvals":       { module: "./approve-cli.js", verb: "approvals", summary: "list the payments waiting for an answer or a result" },
   "rotate":          { module: "./rotate.js",               summary: "move everything to a fresh wallet when the words may have leaked (dry run first; --check-old later)" },
 };
 
@@ -68,8 +72,9 @@ export async function main() {
   }
   // Drop the command token so the module's own arg gate sees exactly its flags
   // at argv[2+]. argv[1] stays this file, so the modules' direct-run guards do
-  // NOT fire on import — main() below is the single invocation.
-  process.argv.splice(2, 1);
+  // NOT fire on import — main() below is the single invocation. A module that
+  // serves several commands gets its verb there instead.
+  process.argv.splice(2, 1, ...(entry.verb ? [entry.verb] : []));
   const mod = await import(entry.module);
   await mod.main();
 }
