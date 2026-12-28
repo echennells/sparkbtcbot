@@ -215,6 +215,19 @@ describe("ask, yes, the same call", () => {
     expect((await caught(agent().transfer({ to: testSparkAddress(NET, BOB), amount: 7 }))).reasons).toEqual(["new_recipient"]);
   });
 
+  it("known on one network is new on the other, and each is added and removed by itself", async () => {
+    await writeLimits({ askNewRecipients: true });
+    const store = createPaymentHolds();
+    const on = (network) => ({ network, kind: "spark", id: TEST_IDENTITY_PUBKEY });
+    const asks = async () => (await agent("MAINNET").transfer({ to: testSparkAddress("MAINNET"), amount: 5, dryRun: true })).approval.needed;
+    await store.addKnown(on("REGTEST"), { userSaid: "yes" });
+    expect(await asks()).toBe(true);
+    expect(await store.addKnown(on("MAINNET"), { userSaid: "yes" })).toBe(true);
+    expect(await asks()).toBe(false);
+    expect(await store.removeKnown(on("MAINNET"))).toBe(true);
+    expect(await store.known()).toEqual([on("REGTEST")]);
+  });
+
   it("they stay known after their payment's hold is gone, until the user removes them; a list that can't be read refuses", async () => {
     await writeLimits({ askNewRecipients: true });
     await approved();
@@ -579,4 +592,46 @@ it("a no doesn't make a stranger known: only a payment sent after a yes does", a
   hold.parts[0].state = "sent"; // as the paid part of a list is
   await writeFile(file, JSON.stringify(hold));
   expect((await caught(agent().transfer({ ...PAY, amount: 7 }))).reasons).toEqual(["new_recipient"]);
+});
+
+describe("who becomes known when a payment in doubt turns out paid", () => {
+  const PAYEE = { network: NET, kind: "spark", id: TEST_IDENTITY_PUBKEY };
+  const asksNew = { askAboveSats: 100, askNewRecipients: true };
+  const known = () => createPaymentHolds().known();
+  /** The yes to `limits`' question is used, and the reply is lost. */
+  const lostUnder = async (limits) => {
+    await writeLimits(limits);
+    await approved();
+    spark.next = ["never"];
+    return (await caught(agent().transfer(PAY))).transferId;
+  };
+  const lands = async (id) => {
+    spark.ids.set(id, { id, totalValue: 5000, receiverIdentityPublicKey: TEST_IDENTITY_PUBKEY });
+    expect(await agent().transfer(PAY)).toMatchObject({ alreadySent: true });
+  };
+
+  it.each([["removed meanwhile", true], ["never known", false]])("asked about as someone new, unanswered (%s): not known", async (_name, wasKnown) => {
+    if (wasKnown) await createPaymentHolds().addKnown(PAYEE, { userSaid: "I know them" });
+    const id = await lostUnder(wasKnown ? asksNew : { askAboveSats: 100 });
+    if (wasKnown) expect(await createPaymentHolds().removeKnown(PAYEE)).toBe(true);
+    await writeLimits(asksNew);
+    later(61 * MIN);
+    expect((await caught(agent().transfer(PAY))).reasons).toEqual(["above_limit", "new_recipient"]);
+    await lands(id);
+    expect(await known()).toEqual([]);
+  });
+
+  it("a yes to someone new, then asked for another reason: known, unless removed meanwhile", async () => {
+    for (const [i, remove] of [false, true].entries()) {
+      process.env.SPARK_APPROVALS_PATH = join(dir, `approvals-${i}`);
+      spark = fakeWallet();
+      const id = await lostUnder({ askNewRecipients: true });
+      await askAbove(100);
+      later(61 * MIN);
+      expect((await caught(agent().transfer(PAY))).reasons).toEqual(["above_limit"]);
+      if (remove) await createPaymentHolds().removeKnown(PAYEE);
+      await lands(id);
+      expect(await known()).toHaveLength(remove ? 0 : 1);
+    }
+  });
 });

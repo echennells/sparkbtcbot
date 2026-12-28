@@ -8,6 +8,7 @@ import {
   invoiceIsExpired,
   invoiceDescription,
   invoiceSparkFallback,
+  invoiceSparkFallbackText,
   invoiceSparkKeyHint,
 } from "../../lib/bolt11.js";
 import { decodeSparkAddress, getNetworkFromSparkAddress } from "@buildonspark/spark-sdk";
@@ -158,6 +159,14 @@ describe("invoiceSparkFallback", () => {
     expect(invoiceSparkFallback(INVOICE_7D_EXPIRY)).toBeNull();
     expect(invoiceSparkFallback("lnbc1nope")).toBeNull();
     expect(invoiceSparkFallback(undefined)).toBeNull();
+  });
+  it("invoiceSparkFallbackText gives the field's text whatever it is, or null without one", () => {
+    const key = `02${"ab".repeat(32)}`;
+    const raw = freshInvoice(INVOICE_7D_EXPIRY, undefined, { sparkFallback: key });
+    expect(invoiceSparkFallbackText(raw)).toBe(key);
+    expect(invoiceSparkFallback(raw)).toBeNull();
+    expect(invoiceSparkFallbackText(WITH_INVOICE)).toBe(invoiceSparkFallback(WITH_INVOICE));
+    for (const none of [WITH_ADDRESS, INVOICE_7D_EXPIRY, "lnbc1nope", undefined]) expect(invoiceSparkFallbackText(none)).toBeNull();
   });
   it("reads only version 31 (a Spark invoice), and the LAST fallback field, as the SDK pays", () => {
     const real = invoiceSparkFallback(WITH_INVOICE);

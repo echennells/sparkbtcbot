@@ -7,7 +7,7 @@
 //
 // A throwaway payer gets FLOAT sats and a few test tokens from the funded
 // wallet; what is left goes back. Costs about 10 sats of Lightning fees and
-// takes about 9 minutes, much of it waiting: a killed send is looked at again
+// takes about 11 minutes, much of it waiting: a killed send is looked at again
 // only after two minutes, an unpaid invoice is closed only two after it expired.
 //
 // SPARK_TEST_ASK_FIRST_COSTLY=1 adds one 3,000-sat withdrawal (spent for good),
@@ -431,6 +431,39 @@ describeFunded("asking first, with real payments (REGTEST)", () => {
       log("F6, later:", r.err?.code, r.err?.message, JSON.stringify((await call("getBalance", [])).out));
     }
   }, COSTLY ? 30 * MIN : 20 * MIN);
+
+  // Anyone can pay the payee the same amount in a transaction that names the
+  // payer too: only who owned what it spent tells it from the payer's own.
+  it("a lost token reply beside another wallet's look-alike: neither taken for the payment nor hiding it", async () => {
+    const { wallet: stranger } = await createTestWallet();
+    const strangerAddress = await stranger.getSparkAddress();
+    const lookAlike = async (n) => { // spends all it holds, so no change gives it away
+      await funder.transferTokens({ tokenIdentifier: token, tokenAmount: BigInt(n + 1), receiverSparkAddress: strangerAddress });
+      const holds = async () => Number((await stranger.getBalance()).tokenBalances?.get(token)?.availableToSendBalance ?? 0n);
+      expect(await until(holds, n + 1)).toBe(n + 1);
+      return await stranger.batchTransferTokens([[receiverAddress, n], [payerAddress, 1]].map(([to, amount]) => ({ tokenIdentifier: token, tokenAmount: BigInt(amount), receiverSparkAddress: to })));
+    };
+    const cases = [{ n: 8, when: "before", received: 1 }, { n: 9, when: "after", received: 2 }];
+    for (const c of cases) {
+      c.args = [{ tokenIdentifier: token, amount: c.n, to: receiverAddress }];
+      await askAndApprove("transferTokens", c.args);
+      expect((await call("transferTokens", c.args, { kill: { rpc: "^broadcast_transaction$", when: c.when } })).signal).toBe("SIGKILL");
+      c.killedAt = Date.now();
+      c.theirs = await lookAlike(c.n);
+      expect(await until(() => gotTokens(c.n), c.received)).toBe(c.received);
+    }
+    for (const c of cases) {
+      await sleep(Math.max(0, c.killedAt + 2 * MIN + 5_000 - Date.now()));
+      c.again = await call("transferTokens", c.args);
+      log(`look-alike beside a send killed ${c.when}:`, JSON.stringify({ theirs: c.theirs, again: c.again }));
+    }
+    const [never, landed] = cases;
+    expect(never.again.err, "the stranger's isn't this payment").toMatchObject({ code: "PAYMENT_COMMITTED" });
+    const own = (await shop.getTokenTransactions({ tokenIdentifier: token, limit: 100 })).find((t) => t.hash !== landed.theirs && t.outputs.some((o) => o.mine && o.amount === "9"));
+    expect(landed.again.out).toMatchObject({ alreadySent: true, id: own.hash });
+    await quiet();
+    expect([await gotTokens(8), await gotTokens(9)], "nothing more was sent").toEqual([1, 2]);
+  }, 300_000);
 
   // F2: what a withdrawal takes, against what the budget counts. The first
   // SDK call names a fee one sat too low, which must fail before signing.

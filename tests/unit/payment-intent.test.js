@@ -5,7 +5,7 @@ import { describe, it, expect } from "vitest";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { encodeSparkAddress, encodeBech32mTokenIdentifier } from "@buildonspark/spark-sdk";
-import { ASK_REASONS, PAYMENT_OPS, buildIntent, canonicalJson, cleanText, describeIntent, satsText, intentBytes, sameKeyBytes } from "../../lib/payment-intent.js";
+import { ASK_REASONS, PAYMENT_OPS, buildIntent, checkedPayee, canonicalJson, cleanText, describeIntent, satsText, intentBytes, sameKeyBytes } from "../../lib/payment-intent.js";
 import { invoicePaymentHash } from "../../lib/bolt11.js";
 import { amountlessInvoice, freshInvoice } from "../helpers/bolt11.js";
 
@@ -161,6 +161,14 @@ describe("normalizing", () => {
     const to = (id) => build("l1_withdraw", { legs: [{ asset: "sats", amount: 50_000, to: { kind: "l1", id } }] }).legs[0].to.id;
     expect(to(L1.toUpperCase())).toBe(L1);
     expect(to("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2")).toBe("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2");
+    for (const id of ["mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc"]) {
+      expect(() => to(id)).toThrow(/not a valid l1 recipient on this network/);
+      expect(checkedPayee("REGTEST", { kind: "l1", id }).id).toBe(id);
+    }
+    for (const id of ["1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"]) {
+      expect(to(id)).toBe(id);
+      expect(() => checkedPayee("REGTEST", { kind: "l1", id })).toThrow(/not a valid l1 recipient on this network/);
+    }
     const silent = `sp1q${"q".repeat(112)}`; // a silent payment address, which a withdrawal can pay
     expect(to(silent.toUpperCase())).toBe(silent);
     expect(() => to(`sprt1q${"q".repeat(112)}`)).toThrow(/not a valid l1 recipient on this network/);

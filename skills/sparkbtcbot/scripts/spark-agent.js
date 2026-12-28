@@ -4,7 +4,6 @@
 // privacy, or TLS checks for fetch). The runnable demo below loads it.
 import { pathToFileURL } from "node:url";
 import {
-  Network,
   SparkWallet,
   UUID,
   decodeBech32mTokenIdentifier,
@@ -13,9 +12,6 @@ import {
   encodeSparkAddress,
   generateTransferId,
   getNetworkFromSparkAddress,
-  getTxFromRawTxHex,
-  getTxId,
-  validateCoopExitPayoutTransaction,
 } from "@buildonspark/spark-sdk";
 import { loadMnemonicFromEnv, getLoadedSeedContext, seedFileIsSealed, normalizeMnemonic } from "../../../lib/encrypted-seed.js";
 import {
@@ -24,7 +20,7 @@ import {
   DEFAULT_ALLOWLIST_PATH,
 } from "../../../lib/recipients-allowlist.js";
 import { createHash } from "node:crypto";
-import { decodeInvoiceSats, invoiceDescription, invoicePaymentHash, invoicePaymentHashCount, invoiceSecondsRemaining, invoiceSparkFallback, invoiceSparkKeyHint, paymentHashMatches } from "../../../lib/bolt11.js";
+import { decodeInvoiceSats, invoiceDescription, invoicePaymentHash, invoicePaymentHashCount, invoiceSecondsRemaining, invoiceSparkFallback, invoiceSparkFallbackText, invoiceSparkKeyHint, paymentHashMatches } from "../../../lib/bolt11.js";
 import { secp256k1 } from "@noble/curves/secp256k1";
 import {
   lightningEstimateSats,
@@ -39,6 +35,7 @@ import { createPaymentHolds, summarizeHold } from "../../../lib/payment-holds.js
 import { createChatApprover } from "../../../lib/approver.js";
 import { buildIntent, describeIntent } from "../../../lib/payment-intent.js";
 import { tokenBaseline, findTokenPayment, withdrawalBaseline, findWithdrawal } from "../../../lib/find-payment.js";
+import { exitPayoutSats, readableL1Address } from "../../../lib/l1-address.js";
 import { fetchBtcPrice } from "../../../lib/fiat-rate.js";
 import { createL402HoldStore, l402HoldFileName, l402RequestHash } from "../../../lib/l402-holds.js";
 import { createTransferIdStore, invoiceDedupKey, SETTLE_GRACE_MS } from "../../../lib/transfer-ids.js";
@@ -49,7 +46,7 @@ import { validateMnemonic } from "@scure/bip39";
 import { wordlist as englishWordlist } from "@scure/bip39/wordlists/english";
 import { l402TokenExpiry } from "../../../lib/l402-token.js";
 import { PaymentCommittedError, provesNothingSent, preSendCode, classifySdkError, sendOutcomeOf, sparkInvoiceCheck, SPARK_FALLBACK_REFUSED_STEP, NO_LIGHTNING_SWAP, withdrawalNotSigned, withdrawalFeeChanged, withdrawalAlreadyOpen } from "../../../lib/payment-outcome.js";
-import { annotateError, isConnectionFailure, STATUS_PROBLEMS } from "../../../lib/agent-errors.js";
+import { annotateError, CHECK_FIRST_TAIL, isConnectionFailure, STATUS_PROBLEMS } from "../../../lib/agent-errors.js";
 
 // Best-effort BOLT11 amount in sats (undefined for amountless invoices or on a
 // decode error) — used to size the amount-aware Lightning fee cap. Delegates to
@@ -588,14 +585,14 @@ export function sparkInvoiceReceiver(invoice, network) {
 // bare receiver address, or the whole invoice pasted as a line); failing that,
 // compare identity keys so an entry in the other encoding of the same receiver
 // (legacy `sp1…` vs current `spark1…`, or an invoice-bearing form) still
-// matches. Entries that aren't Spark addresses (L1 lines) simply don't match.
-function assertSparkReceiverAllowed(receiver, invoice, allowlist) {
+// matches, on this wallet's `network` only. Entries that aren't Spark addresses (L1 lines) simply don't match.
+function assertSparkReceiverAllowed(receiver, invoice, allowlist, network) {
   if (allowlist === null || allowlist === undefined) return; // not enforced
   if (allowlist.includes(receiver.address) || allowlist.includes(invoice)) return;
   for (const entry of allowlist) {
     try {
       const entryNetwork = getNetworkFromSparkAddress(entry);
-      if (decodeSparkAddress(entry, entryNetwork).identityPublicKey === receiver.identityPublicKey) return;
+      if (entryNetwork === network && decodeSparkAddress(entry, entryNetwork).identityPublicKey === receiver.identityPublicKey) return;
     } catch {
       // not a decodable Spark address — an L1 or malformed line can't match
     }
@@ -612,13 +609,14 @@ function assertSparkReceiverAllowed(receiver, invoice, allowlist) {
 }
 
 // The user's allowedRecipients (lib/spending-limits.js): an exact match, the
-// same Spark identity in another encoding (sp1… vs spark1…), or an L1
-// address in other letter case (bech32 is case-insensitive).
+// same Spark identity on the same network in another encoding (sp1… vs
+// spark1…), or an L1 address in other letter case (bech32 is case-insensitive).
 function limitsRecipientMatch(recipient, list) {
   if (list.includes(recipient)) return true;
   const sparkKey = (a) => {
     try {
-      return decodeSparkAddress(a, getNetworkFromSparkAddress(a)).identityPublicKey;
+      const network = getNetworkFromSparkAddress(a);
+      return `${network}:${decodeSparkAddress(a, network).identityPublicKey}`;
     } catch {
       return null; // not a Spark address
     }
@@ -626,7 +624,7 @@ function limitsRecipientMatch(recipient, list) {
   const key = sparkKey(recipient);
   if (key !== null) return list.some((entry) => sparkKey(entry) === key);
   const lower = String(recipient).toLowerCase();
-  return /^(bc|tb|bcrt)1/.test(lower) && list.some((entry) => entry.toLowerCase() === lower);
+  return /^(?:bc|tb|bcrt|sp|tsp|sprt)1/.test(lower) && list.some((entry) => entry.toLowerCase() === lower);
 }
 
 // --- Asking the user first (lib/payment-holds.js) ---
@@ -680,38 +678,12 @@ const legProof = (t, leg) =>
 // What a repeated call returns instead of paying again, next to the payment's own fields.
 const alreadyPaid = (paid) => ({ alreadySent: true, sentAt: paid.sentAt, holdId: paid.holdId, ...(paid.alsoSent ? { alsoSent: paid.alsoSent } : {}) });
 
-// What a withdrawal's Bitcoin transaction pays an address, in sats: 0 when
-// nothing, null when it can't be read (a silent payment address never can).
-function exitPayoutSats({ rawCoopExitTransaction, coopExitTxid }, address, network) {
-  if (/^s(?:p|prt)1/.test(address)) return null;
-  try {
-    const tx = getTxFromRawTxHex(rawCoopExitTransaction);
-    const amounts = Array.from({ length: tx.outputsLength }, (_, i) => Number(tx.getOutput(i).amount ?? 0)).sort((a, b) => b - a);
-    for (const expectedPayoutAmountSats of amounts) {
-      try {
-        validateCoopExitPayoutTransaction({
-          rawCoopExitTransaction, expectedCoopExitTxid: coopExitTxid, expectedPayoutAddress: address, expectedPayoutAmountSats, network: Network[network],
-        });
-        return expectedPayoutAmountSats;
-      } catch (err) {
-        if (!withdrawalFeeChanged(err)) return null; // not a payout below that, but something unreadable
-      }
-    }
-    return 0;
-  } catch {
-    return null;
-  }
-}
-// Any transaction will do to have the SDK read an address: its checksum and network.
-const SOME_TX = `0200000001${"11".repeat(32)}0000000000ffffffff01e803000000000000160014${"22".repeat(20)}00000000`;
-const readableL1Address = (address, network) =>
-  /^s(?:p|prt)1/i.test(address) || exitPayoutSats({ rawCoopExitTransaction: SOME_TX, coopExitTxid: getTxId(getTxFromRawTxHex(SOME_TX)) }, address, network) !== null;
-
 // The key a Lightning invoice's Spark fallback pays, or null when it has none
 // this can read: then it is paid over Lightning only, which its question says
 // nothing about but its intent does.
 function sparkFallbackKey(bolt11) {
-  const fallback = invoiceSparkFallback(bolt11);
+  const fallback = invoiceSparkFallbackText(bolt11);
+  if (/^[0-9a-f]{66}$/i.test(fallback)) return canonicalKey(fallback);
   try {
     if (fallback) return canonicalKey(decodeSparkAddress(fallback, getNetworkFromSparkAddress(fallback)).identityPublicKey);
   } catch {
@@ -1710,9 +1682,9 @@ export class SparkAgent {
     );
   }
 
-  // Paid after a yes to the question about someone new, or added by the user.
+  // Paid on this network after a yes to the question about someone new, or added by the user.
   async #knownRecipients() {
-    return (await this.#holds.known()).map(({ network, kind, id }) => (kind === "spark" ? encodeSparkAddress({ identityPublicKey: id, network }) : id));
+    return (await this.#holds.known()).filter((k) => k.network === this.#network).map(({ network, kind, id }) => (kind === "spark" ? encodeSparkAddress({ identityPublicKey: id, network }) : id));
   }
 
   // --- Asking the user first ---
@@ -1846,7 +1818,7 @@ export class SparkAgent {
       if (!ctx.baseline) return { state: "none" };
       const address = await this.#sparkAddress();
       return await sparkRead(() => findTokenPayment({
-        wallet: this.#wallet, address, payer: ctx.intent.payer, tokenIdentifiers: [...new Set(ctx.legs.map((l) => l.asset))], legs: ctx.legs,
+        wallet: this.#wallet, address, payer: ctx.intent.payer, tokenIdentifiers: [...new Set(ctx.legs.map((l) => l.asset))], legs: ctx.legs, found: ctx.found,
         tokenIdOf: (tokenIdentifier) => encodeBech32mTokenIdentifier({ tokenIdentifier, network: this.#network }), baseline: ctx.baseline, exclude: ctx.exclude,
       }));
     }
@@ -3525,12 +3497,19 @@ export class SparkAgent {
     if (r?.kind === "notSent") return { state: "notSent" };
     const committed = r?.kind === "committed" || r?.kind === "idInUse";
     const proof = committed ? transferProof(r.transfer) : undefined;
-    if (proof && bolt11 && proof.receiver === sparkFallbackKey(bolt11)) return { state: "paid", proof, result: { transferId: ctx.transferId } };
+    const sparkKey = bolt11 ? sparkFallbackKey(bolt11) : null;
+    if (proof && sparkKey && proof.receiver === sparkKey) return { state: "paid", proof, result: { transferId: ctx.transferId } };
     if (committed && typeof this.#wallet.getTransfer === "function") {
       const t = await Promise.resolve().then(() => this.#wallet.getTransfer(ctx.transferId)).catch(() => null);
       const request = t?.userRequest;
       const found = invoicePaymentHash(request?.encodedInvoice) === ctx.paymentHash ? lightningFinding(request, ctx.amount) : null;
       if (found) return found;
+      // The id made another payment, so never this one. A swap whose request
+      // isn't there yet says nothing, nor does a transfer when this invoice has a
+      // Spark fallback nobody here can read: it may be what that one was paid with.
+      const other = invoicePaymentHash(request?.encodedInvoice);
+      const plain = (t?.type ?? r.transfer?.type) === "TRANSFER" && proof && bolt11 && (sparkKey || !invoiceSparkFallbackText(bolt11)); // not to the invoice's own Spark key, see above
+      if ((other && other !== ctx.paymentHash) || plain) return { state: "notSent" };
     }
     const over = Date.now() >= ctx.invoiceExpiresAt + REINVOICE_GRACE_MS;
     if (!bolt11) return { state: "none", committed };
@@ -3887,7 +3866,7 @@ export class SparkAgent {
       tokens: legs.filter((l) => l.asset !== "sats").map((l) => ({ tokenIdentifier: l.asset, amount: l.amount })),
       allowed: async () => {
         const allowlist = await loadRecipientsAllowlist();
-        entries.forEach((e, i) => assertSparkReceiverAllowed(receivers[i], e.invoice, allowlist));
+        entries.forEach((e, i) => assertSparkReceiverAllowed(receivers[i], e.invoice, allowlist, this.#network));
       },
     };
     const expiryOf = new Map(entries.map((e, i) => [e.invoice, receivers[i].invoiceFields.expiryTime?.getTime()]));
@@ -3905,12 +3884,11 @@ export class SparkAgent {
           throw badInput(new Error("SparkAgent.fulfillInvoice: this call needs the user's yes, and an entry carries a transferId: pay that invoice in a call of its own. Nothing was sent."), "transferId");
         }
       }
-      const expiries = left.map((l) => expiryOf.get(l.invoice)).filter(Number.isFinite);
       const tokens = [...new Set(payment.tokens.map((t) => t.tokenIdentifier))];
       return {
         max: { feeSats: "0" }, reasons,
         context: await this.#questionContext({ limits, reasons, hold, addresses: entries.map((e) => e.to), tokens, claims }),
-        ...(expiries.length ? { invoiceExpiresAt: Math.min(...expiries) } : {}),
+        invoiceExpiries: Object.fromEntries(expiryOf),
       };
     };
     if (dryRun) {
@@ -3956,8 +3934,8 @@ export class SparkAgent {
     try {
       paid = await this.#pay({ draft, gate, unheld, unheldParts, unheldTxs, rail, ...(entries.length === 1 ? { transferId: ids[0] } : {}), ...asked });
     } catch (err) {
-      if (err?.holdId && err.paid?.length) err.nextStep += " The same call again checks the failed ones first and pays none twice.";
-      throw err;
+      if (!err?.holdId || !err.paid?.length) throw err;
+      throw annotateError(err, err.code, { nextStep: `${err.nextStep.replace(CHECK_FIRST_TAIL, "").trim()} The same call again checks the failed ones first and pays none twice.` });
     }
     if (!paid.holdId) return paid.parts[0].raw;
     // The SDK's own shape, whether this call sent a part or an earlier one did.
@@ -3998,10 +3976,19 @@ export class SparkAgent {
       // This try's own transfer paid it.
       if (by?.transferId === ctx.transferId) return { result: { transferId: by.transferId }, proof: { receiver: ctx.legs[0].to.id, amount: ctx.amount } };
       if (by?.sawSender) {
+        // Of a list, the others are still to be paid, and this one stops the call every time.
+        const number = (invoice) => sdkEntries.findIndex((e) => e.invoice === invoice) + 1;
+        const { parts = [] } = (sdkEntries.length > 1 && await this.#holds.get(ctx.holdId).catch(() => null)) || {};
+        const unpaid = parts.filter((p, i) => i !== ctx.part && p.state !== "sent").flatMap((p) => p.legs.map((l) => number(ctx.intent.legs[l].invoice))).sort((a, b) => a - b);
+        const which = sdkEntries.length > 1 ? `invoice ${number(invoices[0])} of this call's list (…${invoices[0].slice(-12)})` : "this invoice";
+        const rest = unpaid.length ? ` NOT paid yet from this list: ${unpaid.join(", ")}.` : "";
         throw annotateError(
-          new Error(`SparkAgent.fulfillInvoice: this invoice is ALREADY PAID, by ${by.byThisWallet ? "this wallet's" : "another wallet's"} transfer ${by.transferId}. Nothing new was paid by this call.`, { cause: failed.error }),
+          new Error(`SparkAgent.fulfillInvoice: ${which} is ALREADY PAID, by ${by.byThisWallet ? "this wallet's" : "another wallet's"} transfer ${by.transferId}. This call didn't pay it again.${rest}`, { cause: failed.error }),
           "PAYMENT_ALREADY_SETTLED",
-          { transferId: by.transferId, nextStep: `Treat this invoice as paid: don't pay it again by any path.${by.byThisWallet ? "" : " Tell the user it was paid by another wallet, not this one."}` },
+          {
+            transferId: by.transferId,
+            nextStep: `Treat ${which} as paid: don't pay it again by any path.${by.byThisWallet ? "" : " Tell the user it was paid by another wallet, not this one."}${rest && `${rest} Pay the rest in a call of their own, without the paid one.`}`,
+          },
         );
       }
       throw failed.error ?? new Error("Spark reported a failure without a reason");
@@ -4286,7 +4273,6 @@ export class SparkAgent {
         asset: o.tokenIdentifier, amount: String(o.tokenAmount), to: { kind: "spark", id: recipients[i]?.key }, ...(recipients[i]?.invoice ? { invoice: recipients[i].invoice } : {}),
       })),
     };
-    const expiries = recipients.map((x) => x.expiresAt).filter(Number.isFinite);
     const gate = async ({ hold }) => {
       for (const a of to) await this.#assertAllowed(a);
       const { limits, reasons } = await this.#checkRules(method, payment, { canAsk });
@@ -4294,7 +4280,7 @@ export class SparkAgent {
       const tokens = [...new Set(outputs.map((o) => o.tokenIdentifier))];
       return {
         max: { feeSats: "0" }, reasons, context: await this.#questionContext({ limits, reasons, hold, addresses, tokens, claims: asked.claims }),
-        ...(expiries.length ? { invoiceExpiresAt: Math.min(...expiries) } : {}),
+        invoiceExpiries: Object.fromEntries(recipients.filter((x) => x.invoice).map((x) => [x.invoice, x.expiresAt])),
       };
     };
     if (dryRun) {
@@ -4803,8 +4789,19 @@ export class SparkAgent {
     }
     const bodyHash = l402BodyHash(reqBody);
     // Finishing one already begun goes on under what its yes covered.
-    const begun = held?.holdId ? await this.#holds.get(held.holdId) : null;
-    const detailsHash = begun?.state === "unsettled" ? begun.intent.rail.bodyHash : l402DetailsHash(bodyHash, headers);
+    let begun = held?.holdId ? await this.#holds.get(held.holdId) : null;
+    const own = l402DetailsHash(bodyHash, headers);
+    // With other headers, it matters what became of that one: only if it is
+    // still in doubt does this call go on under its hash. Spark answers "not
+    // sent" for another wallet's id, so only this wallet's own is looked up.
+    if (begun?.state === "unsettled" && begun.intent.rail.bodyHash !== own) {
+      const me = await this.#payer();
+      if (begun.intent.payer === me.identityPublicKey && begun.intent.network === me.network) {
+        await this.#holds.recheck(begun.id, this.#idRail("fetchL402", "lightning_pay", { amountsSats: [] })).catch(() => {});
+        begun = await this.#holds.get(begun.id);
+      }
+    }
+    const detailsHash = begun?.state === "unsettled" ? begun.intent.rail.bodyHash : own;
     if (held?.holdId) held = await this.#l402HeldByHold(key, held, { url, method, bodyHash });
     held ??= await this.#l402SetAside(key, bodyHash);
     if (held) {
@@ -4819,7 +4816,22 @@ export class SparkAgent {
       // (USER_SWAP_RETURNED), or no attempt of it ever reached the SDK, so no
       // money left — buying below is safe.
     }
-    return await this.#purchaseL402(url, key, request, { maxFee, maxAmt, bodyHash, detailsHash, claims });
+    const retryOf = begun?.state === "unsettled" ? undefined : await this.#l402OtherHeaders(key, begun, bodyHash, detailsHash);
+    return await this.#purchaseL402(url, key, request, { maxFee, maxAmt, bodyHash, detailsHash, claims, retryOf });
+  }
+
+  // An earlier purchase of this request with other headers that may still go
+  // through: failed with its sats not back yet, or given up on. Its hold isn't
+  // found by content, so the payment is told of it by id. One replaced by a
+  // purchase that was paid is left out: the user knew of it then.
+  async #l402OtherHeaders(key, begun, bodyHash, detailsHash) {
+    const mayPay = (h) => h.intent.rail.bodyHash !== detailsHash && (["unsettled", "returning"].includes(h.state) || (h.state === "closed" && h.why === "forgotten"));
+    if (begun?.state === "returning" && mayPay(begun)) return begun.id;
+    const aside = (await this.#l402Store.listAside(key)).filter((rec) => rec.bodyHash === bodyHash);
+    if (!aside.length) return undefined;
+    const all = await this.#holds.list();
+    const open = all.filter((h) => aside.some((rec) => rec.holdId === h.id) && mayPay(h) && !all.some((g) => g.state === "sent" && g.earlier.includes(h.id)));
+    return (open.find((h) => h.state === "unsettled") ?? open[0])?.id;
   }
 
   // Ask for the resource, and check what it wants before any money moves:
@@ -4906,7 +4918,7 @@ export class SparkAgent {
   // as the payment; the payment inside checks them again right before it
   // sends, and doesn't ask. With no rule asking it is bought as #buyL402 does.
   // Otherwise it has a payment hold too, and the L402 record names that.
-  async #purchaseL402(url, key, request, { maxFee, maxAmt, bodyHash, detailsHash, claims }) {
+  async #purchaseL402(url, key, request, { maxFee, maxAmt, bodyHash, detailsHash, claims, retryOf }) {
     const { host, path } = l402Target(url);
     const { origin, search } = new URL(url);
     const method = String(request.method).toUpperCase();
@@ -4949,8 +4961,29 @@ export class SparkAgent {
       return out === LN_START_OVER ? startOver : out;
     };
     const base = this.#idRail("fetchL402", "lightning_pay", payment);
+    // The record of a try in doubt, if it may still be finished.
+    const unfinished = async ({ holdId }) => {
+      const rec = await this.#l402Store.read(key);
+      const over = "possible from ten minutes after its last try; the same call then asks about a new purchase.";
+      if (rec?.holdId !== holdId) {
+        throw annotateError(new Error("its L402 record was set aside"), "CONCURRENT_PAYMENT_ATTEMPT", {
+          resendStep: `Don't pay this any other way. The same call again still looks whether the earlier try went through, and never pays it. To give up on it, on the user's say-so, is \`forget ${holdId}\` (agent.forgetL402 does the same), ${over}`,
+        });
+      }
+      if (l402PassDead(rec.macaroon)) {
+        throw annotateError(new Error("the service's pass has expired, so finishing the payment now could buy a dead one"), "L402_TOKEN_EXPIRED", {
+          resendStep: `Don't pay this any other way. It can't be finished any more, whatever the user says: the pass it would buy is dead. The same call again only looks whether the earlier try went through. Tell the user. If they give up on it, that is \`forget ${holdId}\`, ${over}`,
+        });
+      }
+      return rec;
+    };
     const rail = {
       ...base,
+      // Before the try is touched: refused here, its age still counts from the last real send.
+      resend: async (ctx) => {
+        await unfinished(ctx);
+        return await base.resend(ctx);
+      },
       // The record goes to disk before the payment: one that can't be written
       // refuses here.
       before: async (ctx) => {
@@ -4980,18 +5013,13 @@ export class SparkAgent {
       },
       send: async (ctx) => {
         let { invoice } = challenge ?? {};
-        if (ctx.resend) {
-          const rec = await this.#l402Store.read(key);
-          if (rec?.holdId !== ctx.holdId) throw annotateError(new Error("its L402 record was set aside"), "CONCURRENT_PAYMENT_ATTEMPT");
-          if (l402PassDead(rec.macaroon)) throw annotateError(new Error("the service's pass has expired, so finishing the payment now could buy a dead one"), "L402_TOKEN_EXPIRED");
-          invoice = rec.invoice;
-        }
+        if (ctx.resend) ({ invoice } = await unfinished(ctx)); // it may have been set aside since
         return await this.#sendLightning(ctx, invoice, { noFeeReads: true });
       },
     };
     let paid;
     try {
-      paid = await this.#pay({ draft, gate, unheld, rail, claims, requestDetails });
+      paid = await this.#pay({ draft, gate, unheld, rail, claims, requestDetails, retryOf });
     } catch (err) {
       if (err === free) return free.answer;
       await this.#tidyL402(key);

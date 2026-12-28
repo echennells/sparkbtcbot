@@ -326,7 +326,6 @@ export interface PaymentHold {
   /** When the user last said yes; null: never. */
   approvedAt: number | null;
   closedAt?: number;
-  invoiceExpiresAt?: number;
   userSaid: string | null;
   /** The recipient was removed from the known ones meanwhile: paying this doesn't add them back. */
   dontRemember?: boolean;
@@ -376,10 +375,10 @@ export type PaymentFinding =
   | { state: "failed" }
   /** NO_LIGHTNING_SWAP, and resolveSendOutcome isn't "committed". */
   | { state: "noSwap" }
-  /** Tokens and withdrawals: a match that isn't final. `found`: its ids (a withdrawal has two). */
-  | { state: "found"; found?: string | string[] }
-  /** Unknown, no match, or several. */
-  | { state: "none" };
+  /** Tokens and withdrawals: a match that isn't final. `found`: its ids (a withdrawal has two), or an exit whose payee can't be read (`txId`: it was broadcast). */
+  | { state: "found"; found?: string | string[] | { exit: string; txId?: string }; gone?: string[] }
+  /** Unknown, no match, or several. `gone`: exits that aren't this payment after all, or whose sats are back. */
+  | { state: "none"; gone?: string[] };
 export interface PaymentRail {
   /** The SDK call. Throw the SDK's error unchanged. Without proof (or a matching preimage) an id-based send stays unsettled. */
   send(ctx: RailContext): Promise<{ result?: PaymentResult; proof?: PaymentProof; [more: string]: unknown }>;
@@ -389,7 +388,7 @@ export interface PaymentRail {
   baseline?(ctx: RailContext): Promise<unknown>;
   /** Right before every send, once claimed: reserve the budget under ctx.charge, and check the limits. A throw means this call sends nothing. The returned function undoes it on proof that nothing was sent. */
   before?(ctx: RailContext): Promise<void | (() => unknown)>;
-  /** Before a try in doubt is sent again: throw to refuse (the caller gets PAYMENT_COMMITTED naming why), else why a rule asks now. */
+  /** Before a try in doubt is sent again: throw to refuse (the caller gets PAYMENT_COMMITTED naming why, with the error's `resendStep`, if any, as its nextStep), else why a rule asks now. */
   resend?(ctx: RailContext): Promise<AskReason[]>;
   /** The identity key a Lightning invoice's embedded Spark address pays, or null. */
   sparkReceiver?(ctx: RailContext): string | null | Promise<string | null>;
@@ -407,8 +406,8 @@ export interface PaymentGateResult {
   context?: DescribeContext;
   /** L402, required: the invoice quoted. The price is what it asks for, whatever `cost` says; above max.priceSats it is refused. */
   invoice?: string;
-  /** Spark invoices: when the first of them expires (ms). */
-  invoiceExpiresAt?: number;
+  /** Spark invoices: when each expires (ms), by invoice. */
+  invoiceExpiries?: Record<string, number | undefined>;
 }
 export interface HeldPaymentRequest {
   /** buildIntent's parts, without `max`. */
@@ -462,7 +461,7 @@ export interface PaymentHolds {
   /** Never send it again; from ten minutes after its last try began. */
   forget(id: string, options: { userSaid: string }): Promise<PaymentHold>;
   withdrawQuestion(id: string): Promise<PaymentHold>;
-  /** Look once more at a payment that was given up on. true, and it reads `sent`, if it turns out paid. Never sends. */
+  /** Look once more at a payment that was given up on. true, and it reads `sent`, if all of it turns out paid; of a list, look at `parts` for the rest. Never sends. */
   recheck(id: string, rail: Pick<PaymentRail, "check" | "sparkReceiver">): Promise<boolean>;
   /** Whether a process is sending this hold's payment right now. */
   sending(hold: PaymentHold): boolean;
@@ -703,7 +702,7 @@ export function createTransferIdStore(options?: {
   /**
    * Remove the entry for an invoice whose payment terminally failed. With
    * `expectedId`, only while the entry still records that id. Returns whether
-   * one was removed.
+   * one was removed. The invoice's payment hash will do too.
    */
   forget(bolt11: string, expectedId?: string): Promise<boolean>;
   /** Remove entries whose recorded expiry has passed. Best-effort; returns the count removed. */

@@ -47,7 +47,7 @@ const USAGE =
   "asks every time. --ask-new-recipients: ask the first time.\n" +
   "known: who --ask-new-recipients no longer asks about: those paid after a yes\n" +
   "to that question, until removed. A recipient is a Spark address, a Bitcoin\n" +
-  "address or a website (https://...).\n" +
+  "address or a website (https://..., on the network of SPARK_NETWORK).\n" +
   "--token: rules for one token, in its base units (max, ask, or both); `allow`\n" +
   "for no limit on it, `none` to drop its rules. --other-tokens: every token\n" +
   "without rules; by default they ask once --ask-above is set.\n\n" +
@@ -197,14 +197,14 @@ function describe(limits, path) {
 async function payee(text) {
   if (/^https?:\/\//i.test(text)) {
     if (!URL.canParse(text)) throw usageError(`can't read the website ${JSON.stringify(text)}`);
-    return { network: "MAINNET", kind: "l402", id: new URL(text).origin };
+    return { network: env.SPARK_NETWORK || "MAINNET", kind: "l402", id: new URL(text).origin };
   }
   const { decodeSparkAddress, getNetworkFromSparkAddress } = await import("@buildonspark/spark-sdk");
   try {
     const network = getNetworkFromSparkAddress(text);
     return { network, kind: "spark", id: decodeSparkAddress(text, network).identityPublicKey };
   } catch {
-    return { network: /^(?:bcrt|sprt|tb)1|^[mn2]/i.test(text) ? "REGTEST" : "MAINNET", kind: "l1", id: text };
+    return { network: /^(?:bcrt|sprt|tb)1/i.test(text) || /^[mn2]/.test(text) ? "REGTEST" : "MAINNET", kind: "l1", id: text };
   }
 }
 
@@ -214,7 +214,7 @@ async function known([verb, ...rest]) {
     const list = await holds.known();
     const { encodeSparkAddress } = list.some((k) => k.kind === "spark") ? await import("@buildonspark/spark-sdk") : {};
     stdout.write(list.length
-      ? `Known recipients, paid without the question about someone new:\n${list.map((k) => `  ${k.kind === "spark" ? encodeSparkAddress({ identityPublicKey: k.id, network: k.network }) : k.id}\n`).join("")}`
+      ? `Known recipients, paid without the question about someone new:\n${list.map((k) => `  ${k.kind === "spark" ? encodeSparkAddress({ identityPublicKey: k.id, network: k.network }) : k.id}${k.network === "MAINNET" ? "" : ` (${k.network})`}\n`).join("")}`
       : "No known recipients.\n");
     if ((await readLimits())?.allowedRecipients) stdout.write("Everyone in the user's --recipients list counts as known too.\n");
     return;
@@ -231,6 +231,9 @@ async function known([verb, ...rest]) {
     stdout.write(await holds.removeKnown(to) ? `Removed ${who}: with --ask-new-recipients on, the next payment to them asks.\n` : `${who} wasn't known. Nothing to remove.\n`);
     if ((await readLimits())?.allowedRecipients) stdout.write("Everyone in the user's --recipients list still counts as known.\n");
     return;
+  }
+  if (to.kind === "l1" && !(await import("../../../lib/l1-address.js")).readableL1Address(to.id, to.network)) {
+    throw Object.assign(new Error(`${who} is not a Bitcoin address, or it has a typo. Nothing changed.`), { plain: true });
   }
   if (!(await holds.addKnown(to, { userSaid: words }))) {
     stdout.write(`${who} was already known. Nothing changed.\n`);

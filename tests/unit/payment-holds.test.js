@@ -6,6 +6,8 @@ import { mkdtemp, readFile, readdir, stat, unlink, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeBech32mTokenIdentifier } from "@buildonspark/spark-sdk";
+import { intentHash } from "../../lib/payment-holds.js";
+import { buildIntent } from "../../lib/payment-intent.js";
 import { PaymentCommittedError } from "../../lib/payment-outcome.js";
 import { A, ANA, B, DAY, HOUR, Killed, MIN, fakeSpark, invoice, lowBalance, sdkError } from "../helpers/fake-spark.js";
 
@@ -820,7 +822,7 @@ describe("a call that was partly paid", () => {
 
   it("the same when the second invoice runs out of time, and when it is short of balance", async () => {
     const d = fulfil([2], [3]);
-    const gate = freeGate({ feeSats: "0" }, { invoiceExpiresAt: w.now + MIN });
+    const gate = freeGate({ feeSats: "0" }, { invoiceExpiries: { [SI[3]]: w.now + MIN } });
     const send = async (ctx) => { const r = await w.rail.send(ctx); w.tick(MIN); return r; };
     const late = await caught(holds.pay({ draft: d, gate, rail: { ...w.rail, send } }));
     expect(late).toMatchObject({ code: "INVOICE_EXPIRED", paidParts: [{ legs: [0] }] });
@@ -1189,4 +1191,72 @@ describe("killed at every write and every call", () => {
       if (!dead) break;
     }
   });
+});
+
+it("two tries in doubt that don't know of each other: every question about one names the other, not only the first", async () => {
+  const race = [1, 2].map((i) => w.start().pay({
+    draft: drafts.transfer, gate: freeGate(), rail: w.rail,
+    unheld: async () => {
+      await new Promise((r) => { setTimeout(r, 50); });
+      throw new PaymentCommittedError("timeout", { op: "spark_transfer", transferId: `0190aaaa-bbbb-7ccc-8ddd-eeeeeeeeeee${i}` });
+    },
+  }));
+  await Promise.allSettled(race);
+  expect(await holds.list({ state: "unsettled" })).toHaveLength(2);
+  w.tick(2 * HOUR);
+  w.checkResult = { state: "none" };
+  for (let i = 0; i < 2; i++) {
+    const err = await caught(call(drafts.transfer));
+    expect(err).toMatchObject({ code: "APPROVAL_REQUIRED", earlier: [expect.any(String)] });
+    expect(err.question).toMatch(/Finish it\?.* An earlier payment like this one, from .*, may have gone through\./);
+  }
+});
+
+describe("looking again at a list that was given up on", () => {
+  const giveUp = async (d) => {
+    const id = await approved(d);
+    return async (...next) => {
+      w.next = next;
+      await caught(call(d));
+      w.tick(11 * MIN);
+      w.checkResult = { state: "none" };
+      await holds.forget(id, { userSaid: "forget it" });
+      w.checkResult = null;
+      return id;
+    };
+  };
+
+  it("the second part turns out paid: all of it is, and it reads sent", async () => {
+    const id = await (await giveUp(fulfil([0], [1])))("ok", "lost");
+    expect(await holds.recheck(id, w.rail)).toBe(true);
+    expect(await state(id)).toBe("sent");
+  });
+
+  it("the first turns out paid and the second was never tried: not all of it, and the parts say which", async () => {
+    const id = await (await giveUp(fulfil([0], [1])))("lost");
+    expect(await holds.recheck(id, w.rail)).toBe(false);
+    expect(await holds.get(id)).toMatchObject({ state: "closed", parts: [{ state: "sent" }, { state: "closed" }] });
+  });
+});
+
+it("store() refuses a time that isn't one, before it can make the folder unreadable", async () => {
+  const intent = buildIntent({ ...drafts.transfer, max: { feeSats: "0" } });
+  const question = { holdId: "h_0123456789abcdef", intent, intentHash: intentHash(intent) };
+  for (const bad of [{ createdAt: new Date(w.now).toISOString() }, { createdAt: NaN }, { expiresAt: NaN }]) {
+    expect(await caught(holds.store({ ...question, ...bad }))).toMatchObject({ code: "BAD_INPUT", field: Object.keys(bad)[0] });
+  }
+  expect(await holds.list()).toEqual([]);
+  expect(await holds.store({ ...question, createdAt: w.now, expiresAt: w.now + MIN })).toMatchObject({ state: "pending", expiresAt: w.now + MIN });
+});
+
+it("a list with one part in doubt, and the rest refused by now: the one in doubt is finished, and the rest isn't sent", async () => {
+  const d = fulfil([0], [1]);
+  const id = "0190aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
+  await caught(free(d, {
+    unheld: async () => { throw new PaymentCommittedError("part of the list", { op: d.op }); },
+    unheldParts: () => [{ state: "approved" }, { transferId: id }],
+  }));
+  w.tick(3 * MIN);
+  expect(await caught(free(d, { gate: refuse }))).toMatchObject({ code: "LIMIT_DENIED" });
+  expect(w.received).toMatchObject([{ id, amount: "31" }]);
 });

@@ -104,6 +104,13 @@ describe("fulfillInvoice allowlist gate", () => {
     expect(calls.fulfill).not.toBeNull();
   });
 
+  it("the same receiver's address on another network doesn't permit it", async () => {
+    const { agent, calls } = mkAgent();
+    mockAllowlist = [encodeSparkAddress({ identityPublicKey: RECEIVER_PK, network: "REGTEST" })];
+    await expect(agent.fulfillInvoice([{ invoice: INVOICE }])).rejects.toMatchObject({ code: "RECIPIENT_NOT_ALLOWED" });
+    expect(calls.fulfill).toBeNull();
+  });
+
   it("permits everything when no allowlist file exists (null = not enforced)", async () => {
     const { agent, calls } = mkAgent();
     mockAllowlist = null;

@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { SparkSendOutcomeUnknownError, SparkTransferIdInUseError, SparkValidationError } from "@buildonspark/spark-sdk";
 import { freshInvoice } from "./bolt11.js";
-import { decodeInvoiceSats, invoicePaymentHash, invoiceSparkKeyHint } from "../../lib/bolt11.js";
+import { decodeInvoiceSats, invoicePaymentHash, invoiceSparkFallbackText, invoiceSparkKeyHint } from "../../lib/bolt11.js";
 import { NO_LIGHTNING_SWAP } from "../../lib/payment-outcome.js";
 
 export const ME = "03ce065a94550dc63c368fe87e74d142530881df41c51d8adfb5a98aee3ed74248";
@@ -15,12 +15,12 @@ const BASE = "lnbc20u1p4tzwuqpp5gf0dfe9rdvcw5gdepcsuwykxf85zznpfkl40dqyf6ypecmj4
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 const preimages = new Map(); // payment hash → preimage
 
-/** A REGTEST invoice good for an hour. `sats: null` names no amount; `spark` adds the payee's Spark key. */
-export function invoice(label, { sats = 5000, spark } = {}) {
+/** A REGTEST invoice good for an hour. `sats: null` names no amount; `spark` adds the payee's Spark key, `fallback` that text as its Spark fallback (the fake then pays SHOP). */
+export function invoice(label, { sats = 5000, spark, fallback } = {}) {
   const preimage = sha(`preimage ${label}`);
   const paymentHash = sha(Buffer.from(preimage, "hex"));
   preimages.set(paymentHash, preimage);
-  return freshInvoice(BASE, undefined, { prefix: sats === null ? "lnbcrt" : `lnbcrt${sats * 10}n`, paymentHash, sparkKeyHint: spark });
+  return freshInvoice(BASE, undefined, { prefix: sats === null ? "lnbcrt" : `lnbcrt${sats * 10}n`, paymentHash, sparkKeyHint: spark, sparkFallback: fallback });
 }
 
 export function fakeLightning() {
@@ -59,16 +59,17 @@ export function fakeLightning() {
       const id = String(args.transferId ?? `00000000-0000-7000-8000-${String(w.sends.length).padStart(12, "0")}`);
       const sats = decodeInvoiceSats(args.invoice) ?? args.amountSatsToSend;
       const hash = invoicePaymentHash(args.invoice);
-      const key = invoiceSparkKeyHint(args.invoice);
+      const key = invoiceSparkFallbackText(args.invoice) ? SHOP : invoiceSparkKeyHint(args.invoice);
       const unknown = () => new SparkSendOutcomeUnknownError(id, new Error("UNAVAILABLE"));
       const before = w.ids.get(id);
+      if (w.gone.has(id)) throw Object.assign(new Error("refused"), { name: "SparkStartTransferError" }); // measured: always
       if (before) {
         if (before.encodedInvoice) return answer(before);
         throw new SparkTransferIdInUseError(id, before, new Error("in use"));
       }
       if (step === "never") throw unknown();
       if (args.preferSpark && key) {
-        const t = { id, totalValue: sats, receiverIdentityPublicKey: key, receivers: [{ identityPublicKey: key, amountSats: sats }], transferDirection: "OUTGOING", status: "TRANSFER_STATUS_COMPLETED" };
+        const t = { id, type: "TRANSFER", totalValue: sats, receiverIdentityPublicKey: key, receivers: [{ identityPublicKey: key, amountSats: sats }], transferDirection: "OUTGOING", status: "TRANSFER_STATUS_COMPLETED" };
         w.ids.set(id, t);
         w.received.push({ hash, sats, over: "spark" });
         if (step === "lost") throw unknown();
@@ -104,6 +105,7 @@ export function fakeLightning() {
     resolveSendOutcome: async (id) => {
       if (w.gone.has(String(id))) return { kind: "notSent" };
       const r = w.ids.get(String(id));
+      if (r?.stuck) return { kind: "unknown" }; // measured: committed only once the payment service has the request
       // A swap's own transfer goes to the payment service, and says nothing of the payee.
       if (r?.encodedInvoice) return { kind: "committed", transfer: { id: String(id), totalValue: r.sats, receiverIdentityPublicKey: "03" + "11".repeat(32) } };
       return r ? { kind: "committed", transfer: r } : { kind: "unknown" };

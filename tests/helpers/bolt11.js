@@ -30,7 +30,7 @@ function wordsToBytesPadded(words) {
   return Uint8Array.from(out);
 }
 
-export function freshInvoice(bolt11, nowSec = Math.floor(Date.now() / 1000), { prefix: newPrefix, paymentHash, sparkKeyHint } = {}) {
+export function freshInvoice(bolt11, nowSec = Math.floor(Date.now() / 1000), { prefix: newPrefix, paymentHash, sparkKeyHint, sparkFallback } = {}) {
   const { prefix: oldPrefix, words } = bech32.decode(bolt11, 10_000);
   const prefix = newPrefix ?? oldPrefix;
   const timestamp = Array.from({ length: 7 }, (_, i) => Math.floor(nowSec / 2 ** (5 * (6 - i))) % 32);
@@ -47,6 +47,11 @@ export function freshInvoice(bolt11, nowSec = Math.floor(Date.now() / 1000), { p
     // 'r' (3): one hop, the Spark wallet's key under the SDK's fixed channel id; no fees, no delta.
     const hop = bech32.toWords(Buffer.from(`${sparkKeyHint}f42400f424000001${"00".repeat(10)}`, "hex"));
     tagged.push(3, hop.length >> 5, hop.length & 31, ...hop);
+  }
+  if (sparkFallback) {
+    // 'f' (9): version 31, then the text's bytes.
+    const f = [31, ...bech32.toWords(Buffer.from(sparkFallback, "utf8"))];
+    tagged.push(9, f.length >> 5, f.length & 31, ...f);
   }
   const data = [...timestamp, ...tagged];
   const digest = createHash("sha256").update(Buffer.concat([Buffer.from(prefix, "utf8"), wordsToBytesPadded(data)])).digest();

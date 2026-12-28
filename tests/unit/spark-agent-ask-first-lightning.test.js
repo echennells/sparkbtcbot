@@ -6,6 +6,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { bech32m } from "@scure/base";
+import { encodeSparkAddress } from "@buildonspark/spark-sdk";
 
 // Runs before the nth read of the limits file, so a rule can appear mid-call.
 const reads = { n: 0, at: new Map() };
@@ -21,7 +23,7 @@ const { SparkAgent } = await import("../../skills/sparkbtcbot/scripts/spark-agen
 const { writeLimits } = await import("../../lib/spending-limits.js");
 const { answerHold } = await import("../../lib/approver.js");
 const { createPaymentHolds } = await import("../../lib/payment-holds.js");
-const { fakeLightning, invoice, SHOP } = await import("../helpers/fake-lightning.js");
+const { fakeLightning, invoice, ME, SHOP } = await import("../helpers/fake-lightning.js");
 
 const T0 = 1_700_000_000_000; // in the past: see spark-agent-ask-first.test.js
 const MIN = 60_000;
@@ -510,4 +512,88 @@ it("a dry run refuses an invoice for another network, as the send does", async (
     expect(err.message).toBe("This Lightning invoice is not for REGTEST, or not in its standard form. Nothing was sent.");
   }
   expect(ln.sends).toEqual([]);
+});
+
+describe("a caller's transferId that paid something else", () => {
+  const X = "0190aaaa-bbbb-7ccc-8ddd-00000000000a";
+  const toBob = () => ln.ids.set(X, { id: X, type: "TRANSFER", totalValue: 5000, receiverIdentityPublicKey: ME, receivers: [{ identityPublicKey: ME, amountSats: 5000 }], transferDirection: "OUTGOING", status: "TRANSFER_STATUS_COMPLETED" });
+  const another = () => ln.wallet.payLightningInvoice({ invoice: invoice("other"), transferId: X });
+  // What the operators answered on REGTEST to the second route under a used id.
+  const plainRefusal = () => {
+    const real = ln.wallet.payLightningInvoice;
+    ln.wallet.payLightningInvoice = async (a) => {
+      const before = ln.ids.get(String(a.transferId));
+      if (!before || before.encodedInvoice === a.invoice) return real(a);
+      ln.sends.push(a);
+      throw new Error("Failed to initiate preimage swap");
+    };
+  };
+  it.each([
+    ["a transfer", toBob, {}, plainRefusal],
+    ["a transfer, and the SDK names it", toBob, {}, () => {}],
+    ["another invoice", another, {}, plainRefusal],
+    ["a transfer, and this invoice has a Spark address", toBob, { spark: SHOP }, plainRefusal],
+  ])("%s: refused as the wrong id, sent once, and payable without it", async (_name, use, more, refusal) => {
+    await use();
+    refusal();
+    ln.sends.length = 0;
+    const paidBefore = ln.total();
+    await askAbove();
+    const inv = invoice("a", more);
+    await approved(inv, { transferId: X });
+    await caught(pay(inv, { transferId: X }));
+    later(3 * MIN);
+    const err = await caught(pay(inv, { transferId: X }));
+    expect(err).toMatchObject({ code: "TRANSFER_ID_CONFLICT", transferId: X });
+    expect(err.message).toMatch(/or to another payment/);
+    expect(ln.sends).toHaveLength(1);
+    const ask = await caught(pay(inv));
+    expect(ask).toMatchObject({ code: "APPROVAL_REQUIRED" });
+    expect(ask.question).toMatch(/id was already in use/);
+    await yes(ask.holdId);
+    expect(await pay(inv)).toMatchObject({ settled: true });
+    expect(ln.total()).toBe(paidBefore + 5000);
+    expect(String(ln.sends.at(-1).transferId)).not.toBe(X);
+  });
+
+  it("a swap whose request the payment service doesn't show yet proves nothing", async () => {
+    await askAbove();
+    const inv = invoice("a");
+    const holdId = await approved(inv);
+    ln.next = ["lost"];
+    await caught(pay(inv));
+    ln.wallet.getTransfer = async (id) => ({ id, type: "PREIMAGE_SWAP" });
+    ln.wallet.resumeLightningSend = async () => { throw new Error("UNAVAILABLE"); };
+    later(3 * MIN);
+    expect(await caught(pay(inv))).toMatchObject({ code: "PAYMENT_COMMITTED", holdId });
+    expect(ln.sends).toHaveLength(1);
+  });
+});
+
+describe("an invoice whose Spark fallback isn't a spark1 address", () => {
+  const legacy = (() => {
+    const { words } = bech32m.decode(encodeSparkAddress({ identityPublicKey: SHOP, network: "REGTEST" }), 1000);
+    return bech32m.encode("sprt", words, 1000);
+  })();
+  it.each([["a bare key", SHOP], ["a bare key in capitals", SHOP.toUpperCase()], ["an older sprt1 address", legacy]])("%s: paid over Spark with the reply lost, it is found and not paid again", async (_name, fallback) => {
+    const inv = invoice("fb", { fallback });
+    ln.next = ["lost"];
+    const { holdId } = await caught(pay(inv));
+    later(3 * MIN);
+    expect(await pay(inv)).toMatchObject({ alreadySent: true, holdId });
+    expect(ln.received).toEqual([expect.objectContaining({ sats: 5000, over: "spark" })]);
+    expect(ln.sends).toHaveLength(1);
+  });
+
+  it("one nobody can read: a transfer under its id proves nothing, so it stays in doubt", async () => {
+    const inv = invoice("fb", { fallback: "something new" });
+    ln.next = ["lost"];
+    const { holdId } = await caught(pay(inv));
+    for (let i = 0; i < 3; i++) {
+      later(3 * MIN);
+      expect(await caught(pay(inv))).toMatchObject({ code: "PAYMENT_COMMITTED", holdId });
+    }
+    expect(new Set(ln.sends.map((a) => String(a.transferId))).size).toBe(1); // sent again, but under the id that can only pay once
+    expect(ln.received).toHaveLength(1);
+  });
 });

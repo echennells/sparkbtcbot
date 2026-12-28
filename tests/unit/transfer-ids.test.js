@@ -87,6 +87,7 @@ describe("idForInvoice", () => {
     const b = await store.idForInvoice(UNDECODABLE, mint);
     expect(b.transferId).toBe(a.transferId);
     expect(invoiceDedupKey(UNDECODABLE)).toMatch(/^[0-9a-f]{64}$/);
+    expect(invoiceDedupKey(invoiceDedupKey(DECODABLE))).toBe(invoiceDedupKey(DECODABLE)); // a caller that kept only the payment hash
   });
 
   it("survives a 'process restart' (a second store over the same dir)", async () => {

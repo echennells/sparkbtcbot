@@ -67,6 +67,8 @@ vi.mock("node:crypto", async (real) => {
 
 const { createPaymentHolds } = await import("../../lib/payment-holds.js");
 const { createTransferIdStore } = await import("../../lib/transfer-ids.js");
+const { annotateError, hasAgentCode } = await import("../../lib/agent-errors.js");
+const { PaymentCommittedError } = await import("../../lib/payment-outcome.js");
 const { invoiceSecondsRemaining } = await import("../../lib/bolt11.js");
 const { A, ANA, B, DAY, HOUR, MIN, T0, invoice, lowBalance, sdkError } = await import("../helpers/fake-spark.js");
 
@@ -76,7 +78,9 @@ const FALLBACK = "03f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce0
 const T7 = "btkn1qqqqqq";
 const T8 = "btkn1pppppp";
 const SITE = "https://api.example.com";
-const SI = ["spark1pqqqqsyqcyq5rqwzqf", "spark1pqqqqsyqcyq5rqwzqg", "spark1pqqqqsyqcyq5rqwzqh"];
+const SI = ["spark1pqqqqsyqcyq5rqwzqf", "spark1pqqqqsyqcyq5rqwzqg", "spark1pqqqqsyqcyq5rqwzqh", "spark1pqqqqsyqcyq5rqwzqj", "spark1pqqqqsyqcyq5rqwzqk", "spark1pqqqqsyqcyq5rqwzql"];
+const SI_EXPIRY = { [SI[3]]: T0 + 20 * MIN, [SI[4]]: T0 + DAY }; // the others never expire
+const PAID_ELSEWHERE = SI[5]; // by another wallet: this one's sends of it are refused every time
 const INVOICE_LIFE = 2 * DAY; // the fixture's
 const minted = new Map();
 function mint(label, expiresAt, open = false) {
@@ -110,12 +114,17 @@ const MENU = {
   inv01: fulfil(sparkInvoice(0), sparkInvoice(1)),
   inv12: fulfil(sparkInvoice(1), sparkInvoice(2)),
   invMixed: fulfil(sparkInvoice(0), sparkInvoice(2, T7)),
+  inv31: fulfil(sparkInvoice(3), sparkInvoice(1)),
+  inv34: fulfil(sparkInvoice(3), sparkInvoice(4)),
+  inv4: fulfil(sparkInvoice(4)),
+  inv51: fulfil(sparkInvoice(5), sparkInvoice(1)),
   l402: () => ({ op: "l402", legs: [{ asset: "sats", to: { kind: "l402", id: SITE } }], rail: { requestHash: "a".repeat(64), method: "GET", origin: SITE, path: "/a", bodyHash: "b".repeat(64) } }),
 };
 // Payments that can meet each other, by key or by retryOf.
 const GROUPS = [
   ["transfer"], ["transfer"], ["transfer", "transfer2"], ["token"], ["token"], ["tokens"], ["withdraw"], ["withdraw"], ["ln"], ["ln", "lnShort"], ["lnOpen"], ["lnShort"],
   ["lnFallback"], ["inv01"], ["inv0", "inv1", "inv01", "inv12"], ["inv01", "inv1"], ["inv0", "invMixed"], ["l402"], ["l402"],
+  ["inv31"], ["inv34"], ["inv34", "inv4"], ["inv51"], ["inv51", "inv1"],
 ];
 const CALLER_IDS = ["0190a5c0-0000-7000-8000-000000000001", "0190a5c0-0000-7000-8000-000000000002"];
 
@@ -176,6 +185,7 @@ function createWorld(flags = {}) {
   let holder = null; // of the lock
   let txs = 0;
   let randoms = 0;
+  let wholes = 0;
   let broken = null;
 
   const fail = (rule, message) => {
@@ -238,7 +248,7 @@ function createWorld(flags = {}) {
   }
   async function start(kind, a, fn) {
     const p = {
-      n: procs.length + 1, kind, a, steps: 0, writes: 0, crashAt: a.crash ?? null, failAt: a.fail ?? null, net: [...(a.net ?? [])], look: [...(a.look ?? [])],
+      n: procs.length + 1, kind, a, at: w.now, steps: 0, writes: 0, crashAt: a.crash ?? null, failAt: a.fail ?? null, net: [...(a.net ?? [])], look: [...(a.look ?? [])],
       looked: new Set(), proof: new Set(), failed: new Set(), sent: new Set(), atts: [], refused: false, gate: null, listed: 0, resume: [],
     };
     procs.push(p);
@@ -379,7 +389,7 @@ function createWorld(flags = {}) {
       }
       if (q.state === "sent") {
         const tx = q.transferId === null && (q.result?.txId ?? q.result?.transferId);
-        const t = tx ? atts.find((x) => x.tx === tx) : tryOf(next, i);
+        const t = tx ? atts.find((x) => (x.tx ?? x.id) === tx) : tryOf(next, i);
         must(t?.status === "paid", "6 sent needs proof", `${name} is recorded as sent, and the receiver got nothing`);
         const open = all.find((g) => g.earlier.includes(id) && g.parts.some((x) => (x.state === "pending" && g.expiresAt > w.now) || (x.state === "approved" && g.approvedUntil > w.now)));
         must(!open, "4 no silent second payment", () => `${id} is known to be paid, and its replacement ${open.id} can still be sent`);
@@ -434,6 +444,9 @@ function createWorld(flags = {}) {
     must(prev.approvedUntil > now, "1 one yes, one payment", `${id} is sent after its yes ran out`);
     must(now - (yes.get(id)?.at ?? 0) <= HOUR, "1 one yes, one payment", `${id} is sent without a yes from the last hour`);
     if (q.transferId === null) must(was.state === "approved", "7 one id, one payment", `${id}.${i} has no id and is sent again while in doubt`);
+    if (was.state === "approved") must(!prev.parts.some((x) => x.state === "unsettled" && tokens.get(x.sender?.token) !== p), "13 doubt first", `${id}.${i} is sent before the part of that call that is in doubt`);
+    const expiry = Math.min(...q.legs.map((l) => SI_EXPIRY[next.intent.legs[l].invoice] ?? Infinity));
+    must(expiry - now >= 30_000, "8 expired invoices", `${id}.${i} is sent with ${(expiry - now) / 1000} s left`);
     if (q.invoiceExpiresAt !== undefined) must(q.invoiceExpiresAt - now >= 30_000, "8 expired invoices", `${id} is sent with ${(q.invoiceExpiresAt - now) / 1000} s left`);
     lookedFirst(p, prev, all, "sent");
     justified(id, next, q, all);
@@ -518,6 +531,11 @@ function createWorld(flags = {}) {
         const use = op === "l402" ? "a purchase" : `${to} ${ctx.amount}`;
         if (!CALLER_IDS.includes(id)) must((usedFor.get(id) ?? use) === use, "7 one id, one payment", `${id} was used for ${usedFor.get(id)}, now for ${use}`);
         usedFor.set(id, usedFor.get(id) ?? use);
+      }
+
+      if (legs[0].invoice === PAID_ELSEWHERE) {
+        if (first) p.proof.add(key);
+        throw annotateError(new Error("paid by another wallet"), "PAYMENT_ALREADY_SETTLED");
       }
 
       const old = id && ids.get(id);
@@ -628,6 +646,7 @@ function createWorld(flags = {}) {
       };
       if (ctx.op !== "l1_withdraw" && ctx.legs[0].asset === "sats") {
         const t = ids.get(ctx.transferId);
+        if (ctx.legs[0].invoice === PAID_ELSEWHERE) return sure("notSent");
         // What Spark says to a wallet about another wallet's id: true of the one that asks, and only of that one.
         if (t && t.payer !== p.payer) return ctx.intent.payer === p.payer ? sure("notSent") : { state: "notSent" };
         if (t?.status === "dead") return sure("notSent");
@@ -675,6 +694,7 @@ function createWorld(flags = {}) {
         if (p.a.refuse) throw Object.assign(new Error("refused"), { code: "LIMIT_DENIED" });
         return p.a.free ? [] : ["above_limit"];
       },
+      provesNothingSent: (err) => err?.code === "PAYMENT_ALREADY_SETTLED",
       sparkReceiver: async (ctx) => (ctx.paymentHash === LN[3].paymentHash ? FALLBACK : null),
     };
   }
@@ -691,7 +711,13 @@ function createWorld(flags = {}) {
     if (hold && !known.includes(hold)) known.push(hold);
     if (err) {
       must(CODES.includes(err.code), "errors", () => `an error the caller can't act on: ${err.code} ${err.stack}`);
+      if (/its invoice has expired/.test(err.message)) { // of a list: the part in doubt, not one paid before
+        const h = readHold(err.holdId);
+        const expiry = (q) => Math.min(q.invoiceExpiresAt ?? Infinity, ...q.legs.map((l) => SI_EXPIRY[h.intent.legs[l].invoice] ?? Infinity));
+        must(!h || !h.parts.some((q) => q.state === "unsettled") || h.parts.every((q) => q.state !== "unsettled" || expiry(q) - w.now < 30_000), "8 expired invoices", `${err.holdId} isn't sent again as expired, and what is in doubt isn't`);
+      }
       if (err.code === "APPROVAL_REQUIRED") {
+        must(err.expiresAt > p.at, "a question can be answered", `${err.holdId} asks, and its answer was over before the call began`);
         must(readHold(err.holdId), "2 always found again", `the question ${err.holdId} isn't on disk`);
         if (seen.includes(err.holdId)) seen.splice(seen.indexOf(err.holdId), 1);
         seen.push(err.holdId);
@@ -706,7 +732,7 @@ function createWorld(flags = {}) {
     }
     const rows = result.holdId ? readHold(result.holdId) : null;
     if (result.holdId && !rows) return; // so slow that the hold was pruned meanwhile
-    if (result.holdId) must(rows.parts.every((q, i) => tryOf(rows, i)?.status === "paid" || atts.some((t) => t.tx && t.status === "paid" && [q.result?.txId, q.result?.transferId, result.parts[i].result?.txId, result.parts[i].result?.transferId].includes(t.tx))), "6 sent needs proof", `the caller was told ${result.holdId} is paid`);
+    if (result.holdId) must(rows.parts.every((q, i) => tryOf(rows, i)?.status === "paid" || atts.some((t) => t.status === "paid" && [q.result?.txId, q.result?.transferId, result.parts[i].result?.txId, result.parts[i].result?.transferId].includes(t.tx ?? t.id))), "6 sent needs proof", `the caller was told ${result.holdId} is paid`);
     else must(p.atts.length && p.atts.every((t) => t.status === "paid"), "6 sent needs proof", "the caller was told it is paid");
   }
 
@@ -729,7 +755,25 @@ function createWorld(flags = {}) {
     p.draft = draft;
     p.parts = draft.legs.length > 1;
     const hasFee = ["lightning_pay", "l1_withdraw", "l402"].includes(draft.op);
-    const gate = async () => {
+    const rail = railFor(p);
+    // A list no rule asks about goes to the SDK whole, which tries every invoice, whatever becomes of the others.
+    let became;
+    const unheld = async ({ charge }) => {
+      charged.add(charge);
+      let failed = null;
+      became = [];
+      const intent = { ...p.intent, max: p.gate.max };
+      for (const [i, leg] of intent.legs.entries()) {
+        const transferId = `0190a5c1-0000-7000-8000-${String(++wholes).padStart(12, "0")}`;
+        const ctx = { holdId: `u_${p.n}`, part: i, n: 1, op: draft.op, intent, legs: [leg], amount: leg.amount, max: intent.max, transferId, charge, resend: false, exclude: [] };
+        const r = await rail.send(ctx).then(() => "sent", (e) => { failed = e; return p.proof.has(`u_${p.n}.${i}.1`) ? "approved" : "unsettled"; });
+        became.push(r === "sent" ? { state: r, result: { transferId } } : r === "approved" ? { state: r } : { transferId, idReused: false });
+      }
+      if (!failed) return became;
+      throw became.every((b) => b.state === "approved") ? (hasAgentCode(failed) ? failed : annotateError(failed, "SPARK_REFUSED")) : new PaymentCommittedError("part of the list", { op: draft.op });
+    };
+    const gate = async ({ intent }) => {
+      p.intent = intent;
       await w.point("the rules");
       p.refused = Boolean(a.refuse);
       if (a.refuse) throw Object.assign(new Error("refused"), { code: "LIMIT_DENIED" });
@@ -738,12 +782,14 @@ function createWorld(flags = {}) {
         max: { feeSats: !hasFee ? "0" : a.dear ? "1000" : "250", ...(draft.op === "l402" ? { priceSats: "2100" } : {}) },
         cost: { feeSats: fee, ...(draft.op === "l402" ? { priceSats: "2000" } : {}) },
         reasons: a.free ? [] : ["above_limit"], context: { limits: { askAboveSats: 0, tokens: { [T7]: { askAbove: "0" }, [T8]: { askAbove: "0" } } } },
+        invoiceExpiries: SI_EXPIRY,
         ...(draft.op === "l402" ? { invoice: mint(`l402 ${p.n}`, T0 + Math.ceil((w.now - T0) / HOUR + 1) * HOUR).bolt11 } : {}),
       };
       return p.gate;
     };
     return store().pay({
-      draft, gate, rail: railFor(p), again: Boolean(a.again),
+      draft, gate, rail, again: Boolean(a.again),
+      ...(a.whole ? { unheld, unheldParts: () => became } : {}),
       ...(a.retryOf !== undefined && known.length ? { retryOf: known.at(-1 - (a.retryOf % known.length)) } : {}),
       ...(a.id !== undefined ? { transferId: CALLER_IDS[a.id] } : {}),
       describe: () => ({ limits: { askAboveSats: 0, tokens: { [T7]: { askAbove: "0" }, [T8]: { askAbove: "0" } } } }),
@@ -874,7 +920,8 @@ function generate(seed) {
     if (r.chance(0.06)) a.dear = true;
     if (r.chance(0.04)) a.refuse = true;
     if (r.chance(0.04)) a.budget = true;
-    return interrupt(a, 40);
+    if (a.free && a.pay.startsWith("inv") && a.pay !== "invMixed" && MENU[a.pay](a).legs.length > 1 && r.chance(0.7)) a.whole = true;
+    return a.whole ? a : interrupt(a, 40); // killed while it pays, it leaves nothing behind, by design
   };
   const actions = [];
   for (let n = 6 + r.int(14); n > 0; n--) {
@@ -992,6 +1039,11 @@ const FOUND = {
   "expiry is checked again after waiting for the lock": [pay("lnShort"), YES, { ...YES, stop: 1 }, pay("lnShort"), tick(19.75 * MIN), GO],
   "a yes is checked again before each part": [pay("inv01"), YES, pay("inv01", { stop: 8 }), tick(61 * MIN), GO],
   "no swap, asked before the invoice expired, proves nothing after": [pay("ln"), YES, pay("ln", { net: ["never"] }), { ...YES, stop: 2 }, pay("ln"), tick(3 * DAY), GO],
+  "a paid invoice's expiry doesn't end the yes for the rest": [pay("inv31"), YES, pay("inv31", { net: ["ok", "low"] }), tick(23 * MIN), pay("inv31"), YES, pay("inv31")],
+  "nor the retry of the one in doubt": [pay("inv34"), YES, pay("inv34", { net: ["ok", "never"] }), tick(23 * MIN), pay("inv34")],
+  "an invoice paid elsewhere doesn't keep the one in doubt from being finished": [pay("inv51", { free: true, whole: true, net: ["ok", "never"] }), tick(3 * MIN), pay("inv51", { free: true })],
+  "nor does an expired one that was never sent": [pay("inv34", { free: true, whole: true, net: ["dead", "never"] }), tick(23 * MIN), pay("inv34"), YES, pay("inv34")],
+  "nor one that is in doubt as well": [pay("inv34", { free: true, whole: true, net: ["never", "never"] }), tick(23 * MIN), pay("inv34"), YES, pay("inv34")],
   "a hold closed today is kept for 30 days": [pay("transfer"), YES, pay("transfer", { net: ["flight"] }), pay("transfer", { stop: 3 }), tick(31 * DAY), GO],
 };
 

@@ -157,6 +157,23 @@ describe("spending limits: maxPaymentSats", () => {
 });
 
 describe("spending limits: allowedRecipients", () => {
+  it("an address on another network doesn't allow the same key on this one", async () => {
+    await writeLimits({ allowedRecipients: [TO] });
+    const wallet = mkWallet();
+    await expect(new SparkAgent(wallet, "MAINNET").transfer({ to: testSparkAddress("MAINNET"), amount: 100 })).rejects.toMatchObject({ code: "LIMIT_DENIED", rule: "allowedRecipients" });
+    expect(wallet.transfer).not.toHaveBeenCalled();
+  });
+
+  it("a silent payment address matches in either letter case", async () => {
+    const silent = `sprt1q${"q".repeat(110)}`;
+    for (const [listed, to] of [[silent, silent.toUpperCase()], [silent.toUpperCase(), silent]]) {
+      await writeLimits({ allowedRecipients: [listed] });
+      const wallet = mkWallet();
+      await new SparkAgent(wallet, NET).withdraw({ to, amount: 50_000, dryRun: true }).catch((e) => expect(e.code).not.toBe("LIMIT_DENIED"));
+      expect(wallet.getWithdrawalFeeQuote).toHaveBeenCalled();
+    }
+  });
+
   it("refuses an address not on the list; the same identity in another form matches", async () => {
     await writeLimits({ allowedRecipients: [testSparkInvoice(NET)] }); // an invoice for TO's identity
     const wallet = mkWallet();

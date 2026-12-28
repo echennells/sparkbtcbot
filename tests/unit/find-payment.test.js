@@ -5,16 +5,23 @@ import { tokenBaseline, findTokenPayment, withdrawalBaseline, findWithdrawal } f
 
 const ME = `02${"aa".repeat(32)}`;
 const ANA = `02${"bb".repeat(32)}`;
+const EVE = `02${"cc".repeat(32)}`;
 const bytes = (h) => new Uint8Array(Buffer.from(h, "hex"));
 const id = (n) => n.toString(16).padStart(64, "0");
 const big = (n) => bytes(BigInt(n).toString(16).padStart(32, "0"));
 
 describe("a token send", () => {
   const out = (to, amount, token = "07") => ({ ownerPublicKey: bytes(to), tokenIdentifier: bytes(token), tokenAmount: big(amount) });
-  const tx = (n, status, ...tokenOutputs) => ({ tokenTransactionHash: bytes(id(n)), status, tokenTransaction: { tokenOutputs } });
+  // It spends the first output of transaction `from`: 900 is the payer's, 901 someone else's, 902 can't be found.
+  const spends = (...from) => ({ $case: "transferInput", transferInput: { outputsToSpend: from.map((n) => ({ prevTokenTransactionHash: bytes(id(n)), prevTokenTransactionVout: 0 })) } });
+  const spending = (tokenInputs, n, status, ...tokenOutputs) => ({ tokenTransactionHash: bytes(id(n)), status, tokenTransaction: { tokenInputs, tokenOutputs, invoiceAttachments: [] } });
+  const tx = (...a) => spending(spends(900), ...a);
+  const settling = (t, ...invoices) => ({ ...t, tokenTransaction: { ...t.tokenTransaction, invoiceAttachments: invoices.map((sparkInvoice) => ({ sparkInvoice })) } });
   // Pages as the operators give them: the newest page without a cursor, oldest first inside it.
-  const history = (txs, size = 50) => ({
+  const history = (txs, size = 50, records = []) => ({
     reads: 0,
+    queryTokenTransactionsByTxHashes: async (hashes) => ({ tokenTransactionsWithStatus: [tx(900, 2, out(ME, 100)), tx(901, 2, out(EVE, 100))].filter((t) => hashes.includes(Buffer.from(t.tokenTransactionHash).toString("hex"))) }),
+    querySparkInvoices: async (list) => ({ invoiceStatuses: records.filter(([i]) => list.includes(i)).map(([invoice, n]) => ({ invoice, status: 2, transferType: { $case: "tokenTransfer", tokenTransfer: { finalTokenTransactionHash: bytes(id(n)) } } })) }),
     async queryTokenTransactionsWithFilters({ cursor, direction, pageSize }) {
       this.reads++;
       expect(direction).toBe("PREVIOUS");
@@ -68,6 +75,49 @@ describe("a token send", () => {
     expect(await find(wallet, { baseline: null })).toEqual({ state: "none" });
     expect(await find(history([tx(2, 2, out(ANA, 5))]), { baseline: [] })).toMatchObject({ state: "paid" }); // the wallet's first
   });
+
+  it("the baseline is longer than a look: an entry gone from it doesn't show an old payment as new", async () => {
+    const txs = [old, ...Array.from({ length: 50 }, (_, i) => tx(i + 2, 2, out(ANA, 100 + i)))];
+    const baseline = await tokenBaseline({ wallet: history(txs), address: "a", tokenIdentifiers: ["t07"] });
+    expect(baseline).toHaveLength(51);
+    const one = txs.toSpliced(20, 1);
+    for (const now of [txs, one, [...one, tx(99, 2, out(ANA, 7))]]) expect(await find(history(now), { baseline })).toEqual({ state: "none" });
+  });
+
+  it("only what the payer spent counts; an owner that can't be read is no answer", async () => {
+    const outs = [out(ANA, 5), out(ME, 1)];
+    const own = tx(3, 2, ...outs);
+    for (const inputs of [spends(901), spends(900, 901), { $case: "mintInput", mintInput: {} }]) {
+      expect(await find(history([old, spending(inputs, 2, 2, ...outs)]))).toEqual({ state: "none" });
+      expect(await find(history([old, spending(inputs, 2, 2, ...outs), own]))).toEqual({ state: "paid", result: { txId: id(3) } });
+    }
+    for (const inputs of [spends(902), spends(900, 902), spends(), undefined]) {
+      expect(await find(history([old, spending(inputs, 2, 2, ...outs)]))).toEqual({ state: "none" });
+      expect(await find(history([old, spending(inputs, 2, 2, ...outs), own]))).toEqual({ state: "none" });
+    }
+  });
+
+  it("one found before is still it once its inputs and outputs are gone; another that fits as well is no answer", async () => {
+    const bare = (n, status) => spending(spends(), n, status);
+    for (const found of [[id(2)], id(2)]) {
+      expect(await find(history([old, bare(2, 3)]), { found })).toEqual({ state: "notSent" });
+      expect(await find(history([old, bare(2, 2)]), { found })).toEqual({ state: "paid", result: { txId: id(2) } });
+      expect(await find(history([old, bare(2, 3), tx(3, 2, out(ANA, 5))]), { found })).toEqual({ state: "none" });
+      expect(await find(history([old, bare(2, 3)]), { found, exclude: [id(2)] })).toEqual({ state: "none" });
+    }
+    expect(await find(history([old, bare(2, 3)]), { found: [id(4)] })).toEqual({ state: "none" });
+  });
+
+  it("a Spark invoice's payment names that invoice, itself or in the invoice's record; a plain send names none", async () => {
+    const plain = tx(2, 2, out(ANA, 5));
+    const bill = [{ ...legs[0], invoice: "spark1a" }];
+    expect(await find(history([old, plain]), { legs: bill })).toEqual({ state: "none" });
+    expect(await find(history([old, plain], 50, [["spark1a", 2]]), { legs: bill })).toMatchObject({ state: "paid" });
+    expect(await find(history([old, plain], 50, [["spark1a", 3]]), { legs: bill })).toEqual({ state: "none" });
+    expect(await find(history([old, settling(plain, "SPARK1A")]), { legs: bill })).toMatchObject({ state: "paid" });
+    for (const names of [["spark1b"], ["spark1a", "spark1b"]]) expect(await find(history([old, settling(plain, ...names)]), { legs: bill })).toEqual({ state: "none" });
+    expect(await find(history([old, settling(plain, "spark1a")]))).toEqual({ state: "none" });
+  });
 });
 
 describe("a withdrawal", () => {
@@ -115,9 +165,10 @@ describe("a withdrawal", () => {
   });
 
   it("an exit of that amount whose address can't be read is found; one to another address isn't ours", async () => {
-    expect(await find(wallet([exit(2), old], [oldRequest]))).toEqual({ state: "found", found: ["t2"] });
-    expect(await find(wallet([exit(2), old], [request(2, "SUCCEEDED", null, { transfer: { sparkId: "t2" } }), oldRequest]))).toEqual({ state: "found", found: ["t2"] });
-    expect(await find(wallet([exit(2), old], [request(2, "SUCCEEDED", 0, { transfer: { sparkId: "t2" } }), oldRequest]))).toEqual({ state: "none" });
+    expect(await find(wallet([exit(2), old], [oldRequest]))).toEqual({ state: "found", found: { exit: "t2" } });
+    expect(await find(wallet([exit(2), old], [request(2, "SUCCEEDED", null, { transfer: { sparkId: "t2" } }), oldRequest]))).toEqual({ state: "found", found: { exit: "t2", txId: "x2" } });
+    expect(await find(wallet([exit(2), old], [request(2, "SUCCEEDED", 0, { transfer: { sparkId: "t2" } }), oldRequest]))).toEqual({ state: "none", gone: ["t2"] });
+    expect(await find(wallet([exit(2), old], [oldRequest]), { exclude: ["t2"] })).toEqual({ state: "none", gone: ["t2"] });
     expect(await find(wallet([exit(2, { totalValue: 50_001 }), exit(3, { type: "TRANSFER" }), exit(4, { transferDirection: "INCOMING" }), old], [oldRequest]))).toEqual({ state: "none" });
   });
 
@@ -131,6 +182,39 @@ describe("a withdrawal", () => {
     const two = wallet([exit(3), exit(2), old], [request(3, "SUCCEEDED", 49_800, { transfer: { sparkId: "t3" } }), request(2, "SUCCEEDED", 49_800, { transfer: { sparkId: "t2" } }), oldRequest]);
     expect(await find(two)).toEqual({ state: "none" });
     for (const other of ["t2", "x2"]) expect(await find(two, { exclude: [other] })).toMatchObject({ result: { txId: "x3" } });
+  });
+
+  it("one that can't be read and gave its sats back blocks nothing", async () => {
+    const back = exit(2, { status: "TRANSFER_STATUS_RETURNED" });
+    const r = (status) => request(2, status, null, { transfer: { sparkId: "t2" } });
+    for (const requests of [[r("FAILED")], [r("EXPIRED")], []]) expect(await find(wallet([back, old], [...requests, oldRequest]))).toEqual({ state: "none", gone: ["t2"] });
+    expect(await find(wallet([exit(2), old], [r("FAILED"), oldRequest]))).toMatchObject({ state: "found" }); // not back yet
+    expect(await find(wallet([back, old], [r("SUCCEEDED"), oldRequest]))).toMatchObject({ state: "found" });
+  });
+
+  it("a transfer id is given only when the two records name each other", async () => {
+    for (const [status, state] of [["SUCCEEDED", "paid"], ["TX_SIGNED", "found"]]) {
+      const loose = await find(wallet([exit(3), old], [request(2, status, 49_800), oldRequest]));
+      expect(loose.state).toBe(state);
+      expect(JSON.stringify(loose)).toContain("x2");
+      expect(JSON.stringify(loose)).not.toContain("t3");
+    }
+  });
+
+  it("requests that can't be reached: an exit in the transfers is still found", async () => {
+    expect(await find(wallet([exit(2), old], []))).toMatchObject({ state: "found" });
+  });
+
+  it("the baseline is longer than a look here too", async () => {
+    const [transfers, requests] = [[], []];
+    for (let n = 51; n > 1; n--) { transfers.push(exit(n, { totalValue: n })); requests.push(request(n, "SUCCEEDED", n, { transfer: { sparkId: `t${n}` } })); }
+    const w = (cut) => ({
+      ...wallet([...transfers.toSpliced(20, cut), old]),
+      getUserRequests: async ({ first, after = 0 }) => { const all = [...requests.toSpliced(20, cut), oldRequest]; const end = after + first; return { entities: all.slice(after, end), pageInfo: { hasNextPage: end < all.length, endCursor: end } }; },
+    });
+    const baseline = await withdrawalBaseline({ wallet: w(0) });
+    expect([baseline.transfers.length, baseline.requests.length]).toEqual([51, 51]);
+    expect((await find(w(1), { baseline })).state).toBe("none");
   });
 
   it("without a baseline, or when it isn't reached, there is no answer", async () => {

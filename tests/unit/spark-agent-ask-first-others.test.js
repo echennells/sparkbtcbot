@@ -23,6 +23,7 @@ const { SparkAgent } = await import("../../skills/sparkbtcbot/scripts/spark-agen
 const { writeLimits } = await import("../../lib/spending-limits.js");
 const { answerHold } = await import("../../lib/approver.js");
 const { createPaymentHolds } = await import("../../lib/payment-holds.js");
+const { CHECK_FIRST_TAIL } = await import("../../lib/agent-errors.js");
 const { testSparkAddress, TEST_IDENTITY_PUBKEY } = await import("../helpers/spark-address.js");
 const { exitTx, L1_ADDRESS, L1_SCRIPT, OTHER_SCRIPT } = await import("../helpers/exit-tx.js");
 
@@ -63,6 +64,8 @@ afterEach(async () => {
 
 const bytes = (h) => new Uint8Array(Buffer.from(h, "hex"));
 const hang = () => new Error("socket hang up");
+const [MINE, BOBS] = ["d1".repeat(32), "d2".repeat(32)];
+const spends = (h) => ({ $case: "transferInput", transferInput: { outputsToSpend: [{ prevTokenTransactionHash: bytes(h), prevTokenTransactionVout: 0 }] } });
 const lowBalance = () => new SparkValidationError("Total target amount exceeds available balance", {});
 const lowTokens = () => new SparkValidationError("Insufficient token amount", {});
 const invoice = (n, { amount = 1000, asset, expiresAt, to = TEST_IDENTITY_PUBKEY } = {}) => encodeSparkAddress({
@@ -79,7 +82,7 @@ const invoice = (n, { amount = 1000, asset, expiresAt, to = TEST_IDENTITY_PUBKEY
 // came. "never": it didn't, and nobody knows. "open": it began and isn't
 // finished. An Error: thrown before anything was sent.
 function fakeSpark() {
-  const w = { next: [], calls: [], tokenTxs: [], exits: [], ids: new Map(), invoices: new Map(), gone: new Set(), fee: 200, quotes: 0, feeAt: new Map() };
+  const w = { next: [], calls: [], tokenTxs: [], exits: [], ids: new Map(), invoices: new Map(), gone: new Set(), fee: 200, quotes: 0, feeAt: new Map(), attached: true };
   let made = 0;
   const hex = (n) => n.toString(16).padStart(64, "0");
   const step = () => {
@@ -87,13 +90,13 @@ function fakeSpark() {
     if (s instanceof Error) throw s;
     return s;
   };
-  const tokenSend = (outputs) => {
+  const tokenSend = (outputs, invoices = []) => {
     w.calls.push(outputs);
     const s = step();
     if (s === "never") throw hang();
     const hash = hex(++made);
     w.tokenTxs.push({
-      hash, status: s === "open" ? 1 : 2,
+      hash, status: s === "open" ? 1 : 2, invoices: w.attached ? invoices : [], for: invoices,
       outputs: outputs.map(([to, asset, amount]) => ({ ownerPublicKey: bytes(to), tokenIdentifier: decodeBech32mTokenIdentifier(asset, NET).tokenIdentifier, tokenAmount: bytes(BigInt(amount).toString(16).padStart(32, "0")) })),
     });
     if (s !== "ok") throw hang();
@@ -110,8 +113,12 @@ function fakeSpark() {
     transferTokens: async (o) => tokenSend([[keyOf(o.receiverSparkAddress), o.tokenIdentifier, o.tokenAmount]]),
     batchTransferTokens: async (list) => tokenSend(list.map((o) => [keyOf(o.receiverSparkAddress), o.tokenIdentifier, o.tokenAmount])),
     queryTokenTransactionsWithFilters: async () => ({
-      tokenTransactionsWithStatus: w.tokenTxs.map((t) => ({ tokenTransactionHash: bytes(t.hash), status: t.status, tokenTransaction: { tokenOutputs: t.outputs } })),
+      tokenTransactionsWithStatus: w.tokenTxs.map((t) => ({ tokenTransactionHash: bytes(t.hash), status: t.status, tokenTransaction: { tokenInputs: spends(t.spends ?? MINE), tokenOutputs: t.outputs, invoiceAttachments: t.invoices.map((sparkInvoice) => ({ sparkInvoice })) } })),
       pageResponse: { hasPreviousPage: false },
+    }),
+    // What the sends above spend: one output of this wallet's, and one of Bob's.
+    queryTokenTransactionsByTxHashes: async (list) => ({
+      tokenTransactionsWithStatus: [[MINE, ME], [BOBS, BOB]].filter(([h]) => list.includes(h)).map(([h, owner]) => ({ tokenTransactionHash: bytes(h), status: 2, tokenTransaction: { tokenOutputs: [{ ownerPublicKey: bytes(owner) }] } })),
     }),
 
     getWithdrawalFeeQuote: async () => {
@@ -158,7 +165,7 @@ function fakeSpark() {
       }
       for (const [asset, es] of tokens) {
         try {
-          const txid = tokenSend(es.map((e) => [TEST_IDENTITY_PUBKEY, asset, e.amount]));
+          const txid = tokenSend(es.map((e) => [TEST_IDENTITY_PUBKEY, asset, e.amount]), es.map((e) => e.invoice));
           w.calls.pop();
           res.tokenTransactionSuccess.push({ tokenIdentifier: asset, invoices: es.map((e) => e.invoice), txid });
         } catch (error) {
@@ -169,7 +176,7 @@ function fakeSpark() {
       return res;
     },
     querySparkInvoices: async (list) => ({
-      invoiceStatuses: list.filter((i) => w.invoices.has(i)).map((i) => ({ invoice: i, status: 2, transferType: { $case: "satsTransfer", satsTransfer: { transferId: bytes(w.invoices.get(i).replaceAll("-", "")) } } })),
+      invoiceStatuses: list.flatMap((i) => w.tokenTxs.filter((t) => t.for.includes(i)).map((t) => ({ invoice: i, status: 2, transferType: { $case: "tokenTransfer", tokenTransfer: { finalTokenTransactionHash: bytes(t.hash) } } }))).concat(list.filter((i) => w.invoices.has(i)).map((i) => ({ invoice: i, status: 2, transferType: { $case: "satsTransfer", satsTransfer: { transferId: bytes(w.invoices.get(i).replaceAll("-", "")) } } }))),
     }),
     getTransfer: async (id) => w.ids.get(id),
     resolveSendOutcome: async (id) => (w.ids.has(id) ? { kind: "committed", transfer: w.ids.get(id) } : { kind: w.gone.has(id) ? "notSent" : "unknown" }),
@@ -596,7 +603,9 @@ describe("fulfillInvoice", () => {
     spark.next = ["ok", "never"];
     const err = await caught(pay(list));
     expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", paid: [{ invoice: list[0].invoice }], failed: [{ outcome: "unknown" }] });
-    expect(err.nextStep).toMatch(/The same call again checks the failed ones first and pays none twice\.$/);
+    expect(err.nextStep).toContain(" The same call again checks the failed ones first and pays none twice. ");
+    expect(err.nextStep.endsWith(CHECK_FIRST_TAIL)).toBe(true);
+    expect(err.nextStep.split(CHECK_FIRST_TAIL)).toHaveLength(2);
     expect(await holdOf(err.holdId)).toMatchObject({ parts: [{ state: "sent" }, { state: "unsettled", transferId: err.failed[0].transferId }] });
     spark.gone.add(err.failed[0].transferId); // the operators now say it never will
     later(3 * MIN);
@@ -779,4 +788,272 @@ it("send again after one that can't be found is a yes or no, and the error names
   later(11 * MIN);
   expect((await caught(call())).question).toMatch(/You told me to forget/);
   expect(spark.calls).toHaveLength(1);
+});
+
+describe("a list whose invoices end at different times", () => {
+  const pay = (list) => agent().fulfillInvoice(list);
+  const list = (second = T0 + 2 * HOUR) => [bill(1, { expiresAt: T0 + 10 * MIN }), bill(2, { expiresAt: second })];
+
+  it.each([["two hours", T0 + 2 * HOUR], ["no expiry", undefined]])("the first paid and expired since, the second (%s) not sent: its yes counts, and pays it once", async (_name, second) => {
+    await askAll();
+    const l = list(second);
+    await approve(() => pay(l));
+    spark.next = ["ok", lowBalance()];
+    const { holdId } = await caught(pay(l));
+    later(65 * MIN); // the yes is over too
+    const err = await caught(pay(l));
+    expect(err).toMatchObject({ code: "APPROVAL_REQUIRED", holdId });
+    expect(err.expiresAt).toBeGreaterThan(Date.now());
+    await yes(holdId);
+    expect((await pay(l)).satsTransactionSuccess).toHaveLength(2);
+    expect(spark.invoices.size).toBe(2);
+  });
+
+  it("a yes ends with the first invoice only until that one is paid", async () => {
+    await askAll();
+    const l = list();
+    const { holdId } = await approve(() => pay(l));
+    expect((await holdOf(holdId)).approvedUntil).toBe(T0 + 10 * MIN);
+    spark.next = ["ok", lowBalance()];
+    await caught(pay(l));
+    later(15 * MIN);
+    expect((await caught(pay(l))).expiresAt).toBe(T0 + 2 * HOUR);
+  });
+
+  it.each([["two hours", T0 + 2 * HOUR], ["no expiry", undefined]])("no limits, the second (%s) in doubt: finished under its own id, whatever the first one's expiry", async (_name, second) => {
+    const l = list(second);
+    spark.next = ["ok", "never"];
+    const first = await caught(pay(l));
+    later(15 * MIN);
+    const err = await caught(pay(l));
+    expect(err.question ?? err.message).toMatch(/Finish it\?/); // the yes nobody gave ended with the first invoice
+    await yes(err.holdId);
+    await pay(l);
+    expect(spark.invoices.get(l[1].invoice)).toBe(first.failed[0].transferId);
+    expect(spark.invoices.size).toBe(2);
+  });
+});
+
+describe("a list with an invoice that another wallet paid", () => {
+  const pay = (list) => agent().fulfillInvoice(list);
+  const other = "11111111-2222-7333-8444-555555555555";
+  const paidElsewhere = ({ invoice: i }) => {
+    spark.invoices.set(i, other);
+    spark.ids.set(other, { id: other, senders: [{ identityPublicKey: BOB }], receiverIdentityPublicKey: TEST_IDENTITY_PUBKEY, totalValue: 1000 });
+  };
+
+  it("the other one in doubt is finished first", async () => {
+    const list = [bill(1), bill(2)];
+    paidElsewhere(list[0]);
+    spark.next = ["ok", "never"];
+    await caught(pay(list));
+    later(3 * MIN);
+    const err = await caught(pay(list));
+    expect(err).toMatchObject({ code: "PAYMENT_ALREADY_SETTLED", transferId: other, paidParts: [{ legs: [1] }] });
+    expect(err.message).toContain(`invoice 1 of this call's list (…${list[0].invoice.slice(-12)}) is ALREADY PAID`);
+    expect(err.message).not.toMatch(/NOT paid yet/);
+    expect(spark.invoices.has(list[1].invoice)).toBe(true);
+  });
+
+  it("the error names it and the ones not paid yet, and those go through in a call of their own", async () => {
+    await askAll();
+    const list = [bill(1), bill(2), bill(3)];
+    await approve(() => pay(list));
+    paidElsewhere(list[1]);
+    const err = await caught(pay(list));
+    expect(err).toMatchObject({ code: "PAYMENT_ALREADY_SETTLED", transferId: other, paidParts: [{ legs: [0] }] });
+    expect(err.message).toMatch(/invoice 2 of this call's list .* NOT paid yet from this list: 3\./);
+    expect(err.nextStep).toMatch(/Pay the rest in a call of their own/);
+    await approve(() => pay([list[2]]));
+    await pay([list[2]]);
+    expect(spark.invoices.size).toBe(3);
+  });
+});
+
+it("a list with a caller's id that Spark says was never sent: the question says another wallet may have used it, each time", async () => {
+  const mine = "0190aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
+  const list = [bill(1), { ...bill(2), transferId: mine }];
+  spark.next = ["ok", "never"];
+  await caught(agent().fulfillInvoice(list));
+  spark.gone.add(mine);
+  later(3 * MIN);
+  const plain = [list[0], { invoice: list[1].invoice }];
+  for (let i = 0; i < 2; i++) {
+    const err = await caught(agent().fulfillInvoice(plain));
+    expect(err).toMatchObject({ code: "APPROVAL_REQUIRED" });
+    expect(err.question).toMatch(/Already paid from this list: 1\..*id was already in use before I tried it/);
+  }
+});
+
+it("the limit that asks was swapped while the question was open: today's reason is asked, kept, and acted on", async () => {
+  spark.wallet.transfer = async (a) => {
+    const t = { id: a.transferId, totalValue: a.amountSats, receiverIdentityPublicKey: TEST_IDENTITY_PUBKEY, senders: [{ identityPublicKey: ME }] };
+    spark.ids.set(a.transferId, t);
+    return t;
+  };
+  const send = () => agent().transfer({ to: TO, amount: 1000 });
+  await writeLimits({ askAboveSats: 100 });
+  expect((await caught(send())).reasons).toEqual(["above_limit"]);
+  await writeLimits({ askNewRecipients: true });
+  const err = await caught(send());
+  expect(err.reasons).toEqual(["new_recipient"]);
+  expect(err.question).toMatch(/before paying someone new/);
+  await yes(err.holdId);
+  await send();
+  expect(await createPaymentHolds().known()).toHaveLength(1);
+});
+
+it("a list in doubt with one invoice expired unsent: the other is finished, then the call says what expired", async () => {
+  const list = [bill(1, { expiresAt: T0 + 10 * MIN }), bill(2)];
+  spark.next = ["never", "never"];
+  const err = await caught(agent().fulfillInvoice(list));
+  spark.gone.add(err.failed[0].transferId);
+  later(15 * MIN);
+  const ask = await caught(agent().fulfillInvoice(list));
+  expect(ask.question).toMatch(/Finish it\?/);
+  await yes(ask.holdId);
+  expect(await caught(agent().fulfillInvoice(list))).toMatchObject({ code: "INVOICE_EXPIRED", paidParts: [{ legs: [1] }] });
+  expect([...spark.invoices]).toEqual([[list[1].invoice, err.failed[1].transferId]]);
+});
+
+describe("a token transaction that looks like the one in doubt", () => {
+  const send = () => agent().transferTokens(SEVEN);
+  const bill7 = () => agent().fulfillInvoice([bill(9, { asset: T7, amount: 5 })]);
+  // Bob pays the same payee the same amount, and this wallet one unit.
+  const lookalike = () => {
+    const out = (to, amount) => ({ ownerPublicKey: bytes(to), tokenIdentifier: decodeBech32mTokenIdentifier(T7, NET).tokenIdentifier, tokenAmount: bytes(amount.toString(16).padStart(32, "0")) });
+    spark.tokenTxs.push({ hash: "ee".repeat(32), status: 2, invoices: [], for: [], spends: BOBS, outputs: [out(TEST_IDENTITY_PUBKEY, 5), out(ME, 1)] });
+  };
+
+  it("someone else's: a send that never left isn't reported as paid", async () => {
+    spark.next = ["never"];
+    await caught(send());
+    lookalike();
+    later(3 * MIN);
+    expect((await caught(send())).code).toBe("PAYMENT_COMMITTED");
+  });
+
+  it("someone else's beside our own: ours is found, and nothing is asked", async () => {
+    spark.next = ["lost"];
+    await caught(send());
+    lookalike();
+    later(3 * MIN);
+    expect(await send()).toMatchObject({ alreadySent: true, id: spark.tokenTxs[0].hash });
+  });
+
+  it.each([true, false])("a plain send and a token invoice of the same amount settle separately (transactions name their invoices: %s)", async (attached) => {
+    spark.attached = attached;
+    spark.next = ["never"];
+    await caught(bill7());
+    spark.next = [attached ? "lost" : "never"];
+    await caught(send());
+    later(3 * MIN);
+    expect((await caught(bill7())).code).toBe("PAYMENT_COMMITTED");
+    if (attached) expect(await send()).toMatchObject({ alreadySent: true, id: spark.tokenTxs[0].hash });
+  });
+
+  it.each([true, false])("a token invoice whose reply was lost is found (transactions name their invoices: %s)", async (attached) => {
+    spark.attached = attached;
+    spark.next = ["lost"];
+    await caught(bill7());
+    later(3 * MIN);
+    expect(await bill7()).toMatchObject({ alreadySent: true, tokenTransactionSuccess: [{ txid: spark.tokenTxs[0].hash }] });
+  });
+});
+
+describe("a withdrawal whose records say less than hoped", () => {
+  const OTHER = "bcrt1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zs4w3j0"; // pays OTHER_SCRIPT
+  const a = () => agent().withdraw(EXIT);
+  const b = () => agent().withdraw({ ...EXIT, to: OTHER });
+  const exit = (id, more = {}) => ({ id, type: "COOPERATIVE_EXIT", transferDirection: "OUTGOING", status: "TRANSFER_STATUS_COMPLETED", totalValue: 50_000, ...more });
+  const pays = (script, salt) => exitTx([[script, 49_800]], salt);
+  const history = (transfers, requests) => {
+    spark.wallet.getTransfers = async (limit, offset) => ({ transfers: transfers.slice(offset, offset + limit), offset });
+    spark.wallet.getUserRequests = async () => ({ entities: requests, pageInfo: { hasNextPage: false } });
+  };
+  const bothInDoubt = async () => {
+    process.env.SPARK_DAILY_BUDGET_SATS = "1000000";
+    spark.next = ["never", "never"];
+    const held = [(await caught(a())).holdId, (await caught(b())).holdId];
+    later(3 * MIN);
+    return held;
+  };
+
+  it("another payment's transfer isn't given as this one's, and that payment isn't sent again", async () => {
+    await bothInDoubt();
+    history([exit("tB")], [{ id: "rB", status: "FAILED", ...pays(OTHER_SCRIPT, 2) }, { id: "rA", status: "TX_BROADCASTED", ...pays(L1_SCRIPT, 1) }]);
+    const paid = await a();
+    expect(paid).toMatchObject({ alreadySent: true, coopExitTxid: pays(L1_SCRIPT, 1).coopExitTxid });
+    expect(paid.transferId ?? null).toBeNull();
+    expect((await caught(b())).code).toBe("PAYMENT_COMMITTED");
+    expect(spark.calls).toHaveLength(2);
+  });
+
+  it("an exit that can't be read yet blocks both, and once it can, settles the right one and frees the other", async () => {
+    const [holdA] = await bothInDoubt();
+    history([exit("tB")], [{ id: "rB", status: "FUTURE_VALUE", ...pays(OTHER_SCRIPT, 2) }]);
+    const err = await caught(a());
+    expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", holdId: holdA });
+    expect(err.message).toMatch(/can't be read yet/);
+    history([exit("tB")], [{ id: "rB", status: "SUCCEEDED", transfer: { sparkId: "tB" }, ...pays(OTHER_SCRIPT, 2) }]);
+    expect(await b()).toMatchObject({ alreadySent: true, transferId: "tB" });
+    later(10 * MIN);
+    expect((await caught(a())).question).toMatch(/^I can't find an earlier payment like this one/);
+  });
+
+  describe("to a silent payment address", () => {
+    const silent = () => agent().withdraw({ ...EXIT, to: `sprt1q${"q".repeat(110)}` });
+
+    it("broadcast: says so with the transaction, claims neither payment nor return, and can be forgotten", async () => {
+      spark.next = ["lost"];
+      const { holdId } = await caught(silent());
+      spark.exits[0].status = "SUCCEEDED";
+      for (const wait of [3 * MIN, 8 * 24 * HOUR]) {
+        later(wait);
+        const err = await caught(silent());
+        expect(err).toMatchObject({ code: "PAYMENT_COMMITTED", holdId });
+        expect(err.message).toContain(`was broadcast (Bitcoin transaction ${spark.exits[0].coopExitTxid}`);
+        expect(err.message).toMatch(/I can't check that it went to this address/);
+        expect(err.message + err.nextStep).not.toMatch(/come back|isn't finished/);
+      }
+      await answerHold(holdId, { answer: "forget", userSaid: "it arrived, forget it" });
+      expect(spark.calls).toHaveLength(1);
+    });
+
+    it("failed and the sats are back: the block an earlier look made ends, and the user is asked", async () => {
+      spark.next = ["lost"];
+      await caught(silent());
+      spark.exits[0].status = "INITIATED";
+      later(3 * MIN);
+      expect((await caught(silent())).message).toMatch(/can't be read yet/);
+      history([exit("t1", { status: "TRANSFER_STATUS_RETURNED" })], [{ ...spark.exits[0], status: "FAILED" }]);
+      later(10 * MIN);
+      expect((await caught(silent())).question).toMatch(/^I can't find an earlier payment like this one/);
+      expect(spark.calls).toHaveLength(1);
+    });
+  });
+});
+
+it("a token send seen open, then cancelled with its inputs gone: it was never made, and the same call pays once", async () => {
+  spark.next = ["open"];
+  await caught(agent().transferTokens(SEVEN));
+  later(3 * MIN);
+  expect((await caught(agent().transferTokens(SEVEN))).message).toMatch(/was found, but it isn't finished/);
+  spark.tokenTxs[0].status = 3;
+  const read = spark.wallet.queryTokenTransactionsWithFilters;
+  spark.wallet.queryTokenTransactionsWithFilters = async (o) => {
+    const res = await read(o);
+    res.tokenTransactionsWithStatus.find((t) => t.status === 3).tokenTransaction.tokenInputs = { $case: "transferInput", transferInput: { outputsToSpend: [] } };
+    return res;
+  };
+  later(3 * MIN);
+  await agent().transferTokens(SEVEN);
+  expect(spark.tokenTxs.map((t) => t.status)).toEqual([3, 2]);
+});
+
+it("batchTransferTokens to a Spark invoice that expires in ten minutes: so does the question", async () => {
+  await askAll();
+  const to = invoice(9, { asset: T7, amount: 5, expiresAt: T0 + 10 * MIN });
+  const err = await caught(agent().batchTransferTokens([{ tokenIdentifier: T7, amount: 5n, to }, { tokenIdentifier: T7, amount: 5n, to: testSparkAddress(NET, BOB) }]));
+  expect(err).toMatchObject({ code: "APPROVAL_REQUIRED", expiresAt: T0 + 10 * MIN });
 });

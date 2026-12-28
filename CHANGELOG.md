@@ -24,12 +24,13 @@ The user can now tell the agent to ask before it pays. "Check with me above $10"
 - **`sparkbtcbot approvals`** lists payments waiting for an answer or a result, and `forget <id> --user-said "..."` gives up on one in doubt.
 - **`SparkAgent`:** `heldPayments()`, `waitForHeld()`, `cancelHeld()`; the options `claims`, `again` and `retryOf` on payment methods (`fetchL402` takes `claims`); `approval` in dry runs; `status().approvals` and the problems `PAYMENT_UNKNOWN_HELD` and `APPROVALS_UNREADABLE`.
 - **An expired invoice whose earlier try was checked and proven unsent says so:** `INVOICE_EXPIRED` with "It was never sent", instead of "check earlier attempts".
-- **Token sends and withdrawals in doubt are looked up** in the wallet's history on the next call, and never sent again by themselves.
+- **Token sends and withdrawals in doubt are looked up** in the wallet's history on the next call, and never sent again by themselves. What a withdrawal to a silent payment address paid can't be read back, so the message names its Bitcoin transaction for the user to check.
 - **`rotate` refuses while a payment is in doubt or its sats are coming back.** `--execute --leave-unsettled --user-said "..."` overrules it.
 - **Exports:** `changeLimits`, `createPaymentHolds`, `createChatApprover`, `answerHold`, and the payment-intent functions. Payments that ask are kept in `~/.spark/approvals/` (`SPARK_APPROVALS_PATH`).
 
 ### Changed
 
+- **Allowed recipients count for their own network only.** A REGTEST Spark address in `allowedRecipients` or `recipients.allow` no longer allows the same key on MAINNET, or the other way round. A silent payment address in `allowedRecipients` now matches in either letter case.
 - **SKILL.md has a section "When a payment needs a yes",** and a merchant purchase that a limit asks about gets one confirmation, not two (merchant-spending.md §3). Skill evals 85-93 cover both; they haven't been run yet.
 
 ## 0.12.0 — 2026-12-27

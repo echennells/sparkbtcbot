@@ -42,6 +42,7 @@ lib/
   payment-intent.js                   # no Node, no SDK: what a payment is (canonical JSON, the bytes to hash) and the question shown to the user
   payment-holds.js                    # payments that asked or ended in doubt (~/.spark/approvals/): the state machine that makes one yes pay at most once; and who counts as known to askNewRecipients (known-recipients.json)
   approver.js                         # who answers the question: the chat approver, answerHold(). Stops mistakes, not a hijacked agent
+  l1-address.js                       # the SDK's reading of a Bitcoin address, and what an exit's transaction pays it
   find-payment.js                     # no Node, no SDK: find a token send or withdrawal in the history, never resend
   wallet-options.js                   # sparkWalletOptions: every wallet opens with the SDK's fee ladders OFF (default ON since 0.13)
   proxy-env.js                        # applyProxyEnv: a proxy set as uppercase HTTPS_PROXY reaches gRPC (lowercase only) and fetch

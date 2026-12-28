@@ -249,7 +249,7 @@ describe("sparkbtcbot limits", () => {
     expect((await known("add", "https://API.example/x?key=secret", "--user-said=yes")).code).toBe(0);
     expect((await known("add", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", ...SAID)).code).toBe(0);
     r = await known();
-    expect(r.stdout).toContain(`  ${ana}\n  https://api.example\n  bc1qw508`);
+    expect(r.stdout).toContain(`  ${ana} (REGTEST)\n  https://api.example\n  bc1qw508`);
     expect((await known("remove", ana)).stdout).toMatch(/^Removed/m);
     expect((await known("remove", ana)).stdout).toMatch(/wasn't known/);
     expect((await known()).stdout).not.toContain(ana);
@@ -259,6 +259,25 @@ describe("sparkbtcbot limits", () => {
     r = await known();
     expect(r.code).toBe(1);
     expect(r.stderr).toMatch(/can't be read[\s\S]*Tell the user/);
+  }, 60_000);
+
+  it("known: a website belongs to SPARK_NETWORK's network, each with its own entry", async () => {
+    const known = (network, ...args) => limitsWith({ SPARK_APPROVALS_PATH: join(dir, "approvals"), SPARK_NETWORK: network }, "known", ...args);
+    const site = "https://api.example";
+    for (const network of ["REGTEST", "MAINNET"]) expect((await known(network, "add", site, ...SAID)).stdout).toMatch(/^Added/);
+    expect((await known("REGTEST")).stdout).toContain(`  ${site} (REGTEST)\n  ${site}\n`);
+    expect((await known("REGTEST", "remove", site)).stdout).toMatch(/^Removed/m);
+    expect((await known("REGTEST")).stdout).toContain(`:\n  ${site}\n`);
+  }, 60_000);
+
+  it("known add: a Bitcoin address with a typo is refused", async () => {
+    const known = (...args) => limitsWith({ SPARK_APPROVALS_PATH: join(dir, "approvals") }, "known", ...args);
+    for (const good of ["1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4"]) expect((await known("add", good, ...SAID)).stdout, good).toMatch(/^Added/m);
+    for (const bad of ["1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb", "satoshinakamotosatoshinakamoto", "MipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5"]) {
+      const r = await known("add", bad, ...SAID);
+      expect(r.code, bad).toBe(1);
+      expect(r.stderr).toMatch(/is not a Bitcoin address, or it has a typo\. Nothing changed\./);
+    }
   }, 60_000);
 
   it("--help prints usage and changes nothing", async () => {
